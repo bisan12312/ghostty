@@ -75,12 +75,8 @@ class BaseTerminalController: NSWindowController,
     /// The previous frame information from the window
     private var savedFrame: SavedFrame?
 
-    /// The frame ⌘M replaced with a half-screen one, kept so the next ⌘M can
-    /// put the window back exactly. Nil while the window is not half-screened.
-    /// See `toggleHalfScreen`.
-    var halfScreenPriorFrame: NSRect?
-    var halfScreenPriorFullscreenMode: FullscreenMode?
-    var halfScreenAwaitingFullscreenExit = false
+    /// Command+M changes only the focused terminal's share of the split layout.
+    var halfPaneToggle = HalfPaneToggle<Ghostty.SurfaceView>()
 
     /// Cache previously applied appearance to avoid unnecessary updates
     private var appliedColorScheme: ghostty_color_scheme_e?
@@ -840,7 +836,7 @@ class BaseTerminalController: NSWindowController,
         }
     }
 
-    /// ⌘D opens the quick-fix agent box and ⌘M toggles the half-screen window.
+    /// ⌘D opens the quick-fix agent box and ⌘M toggles the focused pane's width.
     /// The focused surface would otherwise consume ⌘D through libghostty's
     /// default "split right" binding, and the Window menu would take ⌘M for
     /// Minimize (moved to ⌘⌥M), so both shortcuts are claimed here, before the
@@ -1640,7 +1636,6 @@ class BaseTerminalController: NSWindowController,
 
         // Always resync our appearance
         syncAppearance()
-        completeHalfScreenFullscreenExit()
     }
 
     // MARK: Clipboard Confirmation
