@@ -235,6 +235,51 @@ struct AgentChatRestoreTests {
         #expect(!AgentChatRestore.launchableCommand(savedResume).contains("gpt-5.6-sol"))
     }
 
+    // MARK: - One-time restart bridge selection
+
+    @Test func exactSavedSessionWinsWithoutConsumingTheRestartBridge() {
+        var bridgeWasRead = false
+        let selected = AgentChatRestore.restorationCommand(saved: savedResume) {
+            bridgeWasRead = true
+            return "bridged"
+        }
+
+        #expect(selected == savedResume)
+        #expect(!bridgeWasRead)
+    }
+
+    @Test func exactGuardedClaudeSessionWinsWithoutConsumingTheRestartBridge() {
+        let inner = AgentChat.surfaceCommand(
+            kind: .claude,
+            tokens: [AgentChat.claudeLauncherPath, "--resume", threadID])
+        let guarded = AgentChat.guardedShellCommand(commandLine: inner)
+        var bridgeWasRead = false
+
+        let selected = AgentChatRestore.restorationCommand(saved: guarded) {
+            bridgeWasRead = true
+            return "bridged"
+        }
+
+        #expect(selected == guarded)
+        #expect(!bridgeWasRead)
+    }
+
+    @Test func restartBridgeReplacesAGenericSavedAgentLaunch() {
+        let generic = "'/Users/tester/.codex/bin/codex' '--model' 'gpt-5.6-sol'"
+
+        let selected = AgentChatRestore.restorationCommand(saved: generic) { savedResume }
+
+        #expect(selected == savedResume)
+    }
+
+    @Test func genericSavedLaunchSurvivesWhenTheRestartBridgeHasNothing() {
+        let generic = "'/Users/tester/.codex/bin/codex' '--model' 'gpt-5.6-sol'"
+
+        let selected = AgentChatRestore.restorationCommand(saved: generic) { nil }
+
+        #expect(selected == generic)
+    }
+
     // MARK: - Paused supervisor
 
     /// What bin/five-hour-watchdog writes for a local-claude wrapper that is

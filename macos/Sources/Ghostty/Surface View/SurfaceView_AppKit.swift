@@ -1874,10 +1874,11 @@ extension Ghostty {
             AgentChatRestore.debugLog(
                 "decode: pwd=\(config.workingDirectory ?? "nil") saved=\(savedResumeCommand ?? "nil")"
             )
-            if let resumeCommand = savedResumeCommand
-                ?? AgentChatRestore.consumeResumeCommandFromBridge(
-                    workingDirectory: config.workingDirectory
-                ) {
+            let resumeCommand = AgentChatRestore.restorationCommand(saved: savedResumeCommand) {
+                AgentChatRestore.consumeResumeCommandFromBridge(
+                    workingDirectory: config.workingDirectory)
+            }
+            if let resumeCommand {
                 config.command = AgentChatRestore.launchableCommand(resumeCommand)
             }
 

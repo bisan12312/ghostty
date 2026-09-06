@@ -623,6 +623,41 @@ enum AgentChatRestore {
     /// and reopening a stale chat days later would be wrong.
     static let bridgeLifetime: TimeInterval = 15 * 60
 
+    /// Selects the command a restored surface should launch.
+    ///
+    /// A continuously saved window can contain a generic agent launch when a
+    /// running Codex has several root rollouts open after an in-app `/resume`;
+    /// the process descriptor no longer proves which one is on screen. A
+    /// restart coordinator can bridge the exact current thread around that
+    /// ambiguity. The bridge is consulted only when the saved command itself
+    /// does not already name a UUID, so a valid per-surface identity always
+    /// wins and an unrelated bridge entry is never consumed.
+    static func restorationCommand(saved: String?, bridge: () -> String?) -> String? {
+        if let saved, commandNamesExactSession(saved) {
+            return saved
+        }
+        return bridge() ?? saved
+    }
+
+    /// True when an `AgentChat.shellQuoted` launch line names one exact Claude
+    /// or Codex session. Guarded Claude launches contain another quoted command
+    /// inside `/bin/zsh -c`, so both the outer tokens and nested command text
+    /// are checked.
+    static func commandNamesExactSession(_ command: String) -> Bool {
+        guard let tokens = shellQuotedTokens(command) else { return false }
+
+        for (argument, value) in zip(tokens, tokens.dropFirst())
+        where ["resume", "--resume", "-r"].contains(argument) {
+            if UUID(uuidString: value) != nil { return true }
+        }
+
+        let uuid = #"[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}"#
+        let nestedResume = #"'(?:resume|--resume|-r)' '"# + uuid + #"'"#
+        return tokens.contains {
+            $0.range(of: nestedResume, options: .regularExpression) != nil
+        }
+    }
+
     /// The bridged resume command for a terminal restored in
     /// `workingDirectory`, removed from the bridge so no other terminal
     /// reopens the same chat. Nil when the bridge has nothing for it.
