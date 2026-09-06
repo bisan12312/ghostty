@@ -11,8 +11,11 @@ struct AgentChatDuplicateTests {
             workingDirectory: "/Users/tester/project"
         )
 
-        #expect(chat.duplicateCommand == [
-            "'/Users/tester/.local/bin/claude'",
+        // A Claude copy starts through the project's own launcher, under the
+        // user's shell (see `AgentChat.surfaceCommand`), with the chat's own
+        // options followed by the fork.
+        #expect(chat.duplicateCommand == AgentChat.guardedShellCommand(commandLine: [
+            AgentChat.shellQuoted(AgentChat.claudeLauncherPath),
             "'--dangerously-skip-permissions'",
             "'--model'",
             "'claude-opus-5'",
@@ -20,7 +23,7 @@ struct AgentChatDuplicateTests {
             "'max'",
             "'--continue'",
             "'--fork-session'",
-        ].joined(separator: " "))
+        ].joined(separator: " ")))
     }
 
     @Test func codexChatIsForkedBeforeItsOwnOptions() {
@@ -332,30 +335,96 @@ struct AgentChatDuplicateTests {
         }
     }
 
-    @Test func claudePIDRecordForAnotherProjectFailsVisibly() throws {
+    @Test func claudeRecordWhoseCurrentDirectoryDriftedStillSelectsItsTranscript() throws {
         try withAgentChatTemporaryDirectory { temporaryHome in
+            let fileManager = FileManager.default
             let processID: pid_t = 4242
+            let sessionID = "6f4c1b3e-0000-4000-8000-000000000000"
+            let project = temporaryHome.appendingPathComponent("Work Space")
+            let subfolder = project.appendingPathComponent("phone/android")
+            let transcriptDirectory = temporaryHome
+                .appendingPathComponent(".claude/projects", isDirectory: true)
+                .appendingPathComponent(
+                    AgentChatSessionLocator.claudeProjectSlug(project.path),
+                    isDirectory: true
+                )
+            let transcript = transcriptDirectory.appendingPathComponent("\(sessionID).jsonl")
             let stateDirectory = temporaryHome
                 .appendingPathComponent(".claude/sessions", isDirectory: true)
-            try FileManager.default.createDirectory(
+            try fileManager.createDirectory(at: subfolder, withIntermediateDirectories: true)
+            try fileManager.createDirectory(
+                at: transcriptDirectory,
+                withIntermediateDirectories: true
+            )
+            try fileManager.createDirectory(
                 at: stateDirectory,
                 withIntermediateDirectories: true
             )
+            try Data("{}\n".utf8).write(to: transcript)
+            // The status line records where the chat's shell tool last
+            // `cd`'d, not the project. The chat still runs in the project,
+            // and its transcript lives there: this record is its own.
             try agentChatJSONData([
                 "pid": processID,
-                "sessionId": "6f4c1b3e-0000-4000-8000-000000000000",
-                "cwd": "/Users/tester/other-project",
+                "sessionId": sessionID,
+                "transcriptPath": transcript.path,
+                "cwd": subfolder.path,
+                "recordedAt": 1_800_000_100,
+            ]).write(to: stateDirectory.appendingPathComponent("\(processID).json"))
+
+            let selected = try AgentChatSessionLocator.claudeTranscript(
+                processID: processID,
+                workingDirectory: project.path,
+                homeDirectory: temporaryHome,
+                processStartTime: { _ in Date(timeIntervalSince1970: 1_800_000_000) }
+            )
+
+            #expect(selected == transcript)
+        }
+    }
+
+    @Test func claudeRecordWrittenBeforeTheProcessStartedIsNotItsOwn() throws {
+        try withAgentChatTemporaryDirectory { temporaryHome in
+            let fileManager = FileManager.default
+            let processID: pid_t = 4242
+            let sessionID = "6f4c1b3e-0000-4000-8000-000000000000"
+            let project = temporaryHome.appendingPathComponent("Work Space")
+            let transcriptDirectory = temporaryHome
+                .appendingPathComponent(".claude/projects/earlier-process", isDirectory: true)
+            let transcript = transcriptDirectory.appendingPathComponent("\(sessionID).jsonl")
+            let stateDirectory = temporaryHome
+                .appendingPathComponent(".claude/sessions", isDirectory: true)
+            try fileManager.createDirectory(at: project, withIntermediateDirectories: true)
+            try fileManager.createDirectory(
+                at: transcriptDirectory,
+                withIntermediateDirectories: true
+            )
+            try fileManager.createDirectory(
+                at: stateDirectory,
+                withIntermediateDirectories: true
+            )
+            try Data("{}\n".utf8).write(to: transcript)
+            // Left behind by a process that had this PID before: written
+            // before the current process started, so it is not its record.
+            try agentChatJSONData([
+                "pid": processID,
+                "sessionId": sessionID,
+                "transcriptPath": transcript.path,
+                "cwd": project.path,
+                "recordedAt": 1_800_000_000,
             ]).write(to: stateDirectory.appendingPathComponent("\(processID).json"))
 
             do {
                 _ = try AgentChatSessionLocator.claudeTranscript(
                     processID: processID,
-                    workingDirectory: "/Users/tester/selected-project",
-                    homeDirectory: temporaryHome
+                    workingDirectory: project.path,
+                    homeDirectory: temporaryHome,
+                    processStartTime: { _ in Date(timeIntervalSince1970: 1_800_000_500) }
                 )
-                Issue.record("Expected a mismatched Claude project to be rejected")
+                Issue.record("Expected a record older than the process to be rejected")
             } catch AgentChatError.chatSessionRecordIsUnavailable(let reason) {
-                #expect(reason.contains("different project"))
+                #expect(reason.hasPrefix(AgentChatSessionLocator.claudeMissingRecordReasonPrefix))
+                #expect(reason.contains("before this process started"))
             }
         }
     }
@@ -587,6 +656,158 @@ struct AgentChatDuplicateTests {
             } catch AgentChatError.chatSessionRecordIsUnavailable(let reason) {
                 #expect(reason.contains("no open root rollout"))
             }
+        }
+    }
+
+    @Test func theResumedThreadIsReadFromTheCommandLine() {
+        let id = "01a033f1-99f3-7d03-ba2d-6569dc469dec"
+
+        #expect(AgentChatSessionLocator.codexResumedThreadID(
+            arguments: ["resume", id, "-c", "agents.max_threads=20"]
+        ) == id)
+        #expect(AgentChatSessionLocator.codexResumedThreadID(
+            arguments: ["--resume", id]
+        ) == id)
+
+        // A picker or a most-recent resume names no thread at all, and a fork
+        // writes a different rollout than the id it was handed.
+        #expect(AgentChatSessionLocator.codexResumedThreadID(arguments: ["resume"]) == nil)
+        #expect(AgentChatSessionLocator.codexResumedThreadID(
+            arguments: ["resume", "--last"]
+        ) == nil)
+        #expect(AgentChatSessionLocator.codexResumedThreadID(
+            arguments: ["fork", id]
+        ) == nil)
+        #expect(AgentChatSessionLocator.codexResumedThreadID(
+            arguments: ["-c", "model=gpt-5.6-sol"]
+        ) == nil)
+    }
+
+    @Test func anIdleResumedChatIsFoundByItsOwnThreadID() throws {
+        try withAgentChatTemporaryDirectory { directory in
+            let sessionsDirectory = directory
+                .appendingPathComponent(".codex/sessions/2026/08/24", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: sessionsDirectory,
+                withIntermediateDirectories: true
+            )
+            let sessionsRoot = directory
+                .appendingPathComponent(".codex/sessions", isDirectory: true)
+            let workingDirectory = directory.appendingPathComponent("project").path
+            let id = "01a033f1-99f3-7d03-ba2d-6569dc469dec"
+            let rollout = sessionsDirectory
+                .appendingPathComponent("rollout-2026-08-24T16-24-26-\(id).jsonl")
+            try writeCodexSessionMetadata(
+                to: rollout,
+                id: id,
+                sessionID: id,
+                cwd: workingDirectory,
+                source: "cli",
+                threadSource: "user"
+            )
+
+            // A subagent rollout of the same chat must not be picked up, and
+            // neither must an unrelated thread's file sitting beside it.
+            let subagent = sessionsDirectory
+                .appendingPathComponent("rollout-2026-08-24T17-00-00-01a049ab-6536-7910-b451-880e2ac9b952.jsonl")
+            try writeCodexSessionMetadata(
+                to: subagent,
+                id: "01a049ab-6536-7910-b451-880e2ac9b952",
+                sessionID: "01a049a8-f23a-7dc2-abd0-bd92ffefaf80",
+                cwd: workingDirectory,
+                source: "cli",
+                threadSource: "subagent"
+            )
+
+            let selected = try AgentChatSessionLocator.codexRollout(
+                threadID: id,
+                sessionsRoot: sessionsRoot,
+                workingDirectory: workingDirectory
+            )
+
+            #expect(selected.lastPathComponent == rollout.lastPathComponent)
+        }
+    }
+
+    @Test func aResumedThreadFromAnotherProjectIsRejected() throws {
+        try withAgentChatTemporaryDirectory { directory in
+            let sessionsRoot = directory
+                .appendingPathComponent(".codex/sessions", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: sessionsRoot,
+                withIntermediateDirectories: true
+            )
+            let id = "01a033f1-99f3-7d03-ba2d-6569dc469dec"
+            let rollout = sessionsRoot
+                .appendingPathComponent("rollout-2026-08-24T16-24-26-\(id).jsonl")
+            try writeCodexSessionMetadata(
+                to: rollout,
+                id: id,
+                sessionID: id,
+                cwd: directory.appendingPathComponent("another-project").path,
+                source: "cli",
+                threadSource: "user"
+            )
+
+            do {
+                _ = try AgentChatSessionLocator.codexRollout(
+                    threadID: id,
+                    sessionsRoot: sessionsRoot,
+                    workingDirectory: directory.appendingPathComponent("project").path
+                )
+                Issue.record("Expected another project's thread to be rejected")
+            } catch AgentChatError.chatSessionRecordIsUnavailable(let reason) {
+                #expect(reason.contains("not a root chat for this project"))
+            }
+        }
+    }
+
+    @Test func aChatThatHasNotWrittenItsRecordYetIsRetried() throws {
+        try withAgentChatTemporaryDirectory { directory in
+            let sessionID = "0a3052ee-7c9f-4ca7-9436-57afa48e1044"
+            let workingDirectory = directory.appendingPathComponent("project").path
+            let projectDirectory = directory
+                .appendingPathComponent(".claude/projects", isDirectory: true)
+                .appendingPathComponent(
+                    AgentChatSessionLocator.claudeProjectSlug(workingDirectory),
+                    isDirectory: true
+                )
+            try FileManager.default.createDirectory(
+                at: projectDirectory,
+                withIntermediateDirectories: true
+            )
+            let transcript = projectDirectory.appendingPathComponent("\(sessionID).jsonl")
+            try Data("{}\n".utf8).write(to: transcript)
+
+            let stateDirectory = directory
+                .appendingPathComponent(".claude/sessions", isDirectory: true)
+            try FileManager.default.createDirectory(
+                at: stateDirectory,
+                withIntermediateDirectories: true
+            )
+
+            // Claude writes the record a moment after the process starts, which
+            // is exactly the window a terminal opened by this feature lands in.
+            var waitCount = 0
+            let selected = try AgentChatSessionLocator.claudeTranscriptWithRetry(
+                processID: 4242,
+                workingDirectory: workingDirectory,
+                homeDirectory: directory,
+                maximumAttempts: 3,
+                waitBeforeRetry: {
+                    waitCount += 1
+                    guard waitCount == 2 else { return }
+                    try? agentChatJSONData([
+                        "pid": 4242,
+                        "sessionId": sessionID,
+                        "cwd": workingDirectory,
+                        "transcriptPath": transcript.path,
+                    ]).write(to: stateDirectory.appendingPathComponent("4242.json"))
+                }
+            )
+
+            #expect(selected == transcript.standardizedFileURL)
+            #expect(waitCount == 2)
         }
     }
 

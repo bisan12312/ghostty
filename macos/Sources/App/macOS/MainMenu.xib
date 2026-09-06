@@ -166,6 +166,21 @@
                                     <action selector="newTab:" target="-1" id="KoW-K7-hw5"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Open Project in New Tab…" keyEquivalent="o" id="WDP-Op-En1">
+                                <connections>
+                                    <action selector="openProjectInNewTab:" target="-1" id="WDP-aC-Tn1"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Open File in Project…" keyEquivalent="f" id="OFP-cL-001">
+                                <connections>
+                                    <action selector="openProjectFile:" target="-1" id="OFP-aC-001"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Fix the Terminal…" keyEquivalent="d" id="QFX-Mi-001">
+                                <connections>
+                                    <action selector="openQuickFixPanel:" target="-1" id="QFX-aC-001"/>
+                                </connections>
+                            </menuItem>
                             <menuItem isSeparatorItem="YES" id="m54-Is-iLE"/>
                             <menuItem title="Split Right" id="VUR-Ld-nLx">
                                 <modifierMask key="keyEquivalentModifierMask"/>
@@ -191,7 +206,27 @@
                                     <action selector="splitUp:" target="-1" id="bbi-dK-pOS"/>
                                 </connections>
                             </menuItem>
+                            <menuItem title="Duplicate Chat Right" keyEquivalent=";" id="DCR-cL-001">
+                                <connections>
+                                    <action selector="duplicateChatInSplitRight:" target="-1" id="DCR-aC-001"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Open Chat in Other Agent Right" keyEquivalent="p" id="HCR-cL-001">
+                                <connections>
+                                    <action selector="handoffChatInSplitRight:" target="-1" id="HCR-aC-001"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Switch Chat to Other Subscription Now" keyEquivalent="s" id="SCS-cL-001">
+                                <connections>
+                                    <action selector="switchChatSubscriptionNow:" target="-1" id="SCS-aC-001"/>
+                                </connections>
+                            </menuItem>
                             <menuItem isSeparatorItem="YES" id="sjq-M1-UGS"/>
+                            <menuItem title="Delete Terminal" keyEquivalent="'" id="LTD-cL-001">
+                                <connections>
+                                    <action selector="deleteFocusedTerminal:" target="-1" id="LTD-aC-001"/>
+                                </connections>
+                            </menuItem>
                             <menuItem title="Close" id="DVo-aG-piG">
                                 <modifierMask key="keyEquivalentModifierMask"/>
                                 <connections>
@@ -374,11 +409,47 @@
                         </items>
                     </menu>
                 </menuItem>
+                <menuItem title="Subscription" id="SUB-tl-001">
+                    <modifierMask key="keyEquivalentModifierMask"/>
+                    <menu key="submenu" title="Subscription" id="SUB-mn-001">
+                        <items>
+                            <menuItem title="Always Sub A" id="SUB-it-00A">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="selectSubscriptionA:" target="bbz-4X-AYv" id="SUB-ac-00A"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Always Sub B" id="SUB-it-00B">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="selectSubscriptionB:" target="bbz-4X-AYv" id="SUB-ac-00B"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem isSeparatorItem="YES" id="SUB-sp-001"/>
+                            <menuItem title="Auto (Weight by Remaining Weekly Capacity)" id="SUB-it-00U">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="selectSubscriptionAuto:" target="bbz-4X-AYv" id="SUB-ac-00U"/>
+                                </connections>
+                            </menuItem>
+                            <menuItem title="Confidence…" id="SUB-it-00C">
+                                <modifierMask key="keyEquivalentModifierMask"/>
+                                <connections>
+                                    <action selector="openSubscriptionConfidencePanel:" target="bbz-4X-AYv" id="SUB-ac-00C"/>
+                                </connections>
+                            </menuItem>
+                        </items>
+                        <connections>
+                            <outlet property="delegate" destination="bbz-4X-AYv" id="SUB-dl-001"/>
+                        </connections>
+                    </menu>
+                </menuItem>
                 <menuItem title="Window" id="aUF-d1-5bR">
                     <modifierMask key="keyEquivalentModifierMask"/>
                     <menu key="submenu" title="Window" systemMenu="window" id="Td7-aD-5lo">
                         <items>
                             <menuItem title="Minimize" keyEquivalent="m" id="OY7-WF-poV">
+                                <modifierMask key="keyEquivalentModifierMask" option="YES" command="YES"/>
                                 <connections>
                                     <action selector="performMiniaturize:" target="-1" id="VwT-WD-YPe"/>
                                 </connections>

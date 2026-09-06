@@ -12,6 +12,8 @@ enum TerminalTabColor: Int, CaseIterable, Codable {
     case green
     case teal
     case graphite
+    case white
+    case black
 
     var localizedName: String {
         switch self {
@@ -35,6 +37,10 @@ enum TerminalTabColor: Int, CaseIterable, Codable {
             return "Teal"
         case .graphite:
             return "Graphite"
+        case .white:
+            return "White"
+        case .black:
+            return "Black"
         }
     }
 
@@ -64,7 +70,21 @@ enum TerminalTabColor: Int, CaseIterable, Codable {
             }
         case .graphite:
             return .systemGray
+        case .white:
+            return .white
+        case .black:
+            return .black
         }
+    }
+
+    /// A checkmark color that stays legible on top of this swatch.
+    var checkmarkColor: Color {
+        guard let displayColor,
+              let custom = TerminalTabCustomColor(displayColor) else {
+            return .secondary
+        }
+
+        return Color(nsColor: custom.readableForegroundColor)
     }
 
     func swatchImage(selected: Bool) -> NSImage {
@@ -107,34 +127,37 @@ enum TerminalTabColor: Int, CaseIterable, Codable {
 
 // MARK: - Menu View
 
-/// A SwiftUI view displaying a color palette for tab color selection.
+/// A SwiftUI view displaying the background and text color palettes for a tab.
 /// Used as a custom view inside an NSMenuItem in the tab context menu.
 struct TabColorMenuView: View {
-    @State private var currentSelection: TerminalTabColor
-    let onSelect: (TerminalTabColor) -> Void
+    @State private var backgroundSelection: TerminalTabColor?
+    @State private var textSelection: TerminalTabColor?
+    let onSelectBackground: (TerminalTabColor) -> Void
+    let onSelectText: (TerminalTabColor) -> Void
 
-    init(selectedColor: TerminalTabColor, onSelect: @escaping (TerminalTabColor) -> Void) {
-        self._currentSelection = State(initialValue: selectedColor)
-        self.onSelect = onSelect
+    /// A nil selection means a custom color is in use, so no swatch is checked.
+    init(
+        backgroundSelection: TerminalTabColor?,
+        textSelection: TerminalTabColor?,
+        onSelectBackground: @escaping (TerminalTabColor) -> Void,
+        onSelectText: @escaping (TerminalTabColor) -> Void
+    ) {
+        self._backgroundSelection = State(initialValue: backgroundSelection)
+        self._textSelection = State(initialValue: textSelection)
+        self.onSelectBackground = onSelectBackground
+        self.onSelectText = onSelectText
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 3) {
-            Text("Tab Color")
-                .padding(.bottom, 2)
+        VStack(alignment: .leading, spacing: 8) {
+            palette("Terminal Background", selection: backgroundSelection) { color in
+                backgroundSelection = color
+                onSelectBackground(color)
+            }
 
-            ForEach(Self.paletteRows, id: \.self) { row in
-                HStack(spacing: 2) {
-                    ForEach(row, id: \.self) { color in
-                        TabColorSwatch(
-                            color: color,
-                            isSelected: color == currentSelection
-                        ) {
-                            currentSelection = color
-                            onSelect(color)
-                        }
-                    }
-                }
+            palette("Terminal Text", selection: textSelection) { color in
+                textSelection = color
+                onSelectText(color)
             }
         }
         .padding(.leading, Self.leadingPadding)
@@ -143,9 +166,33 @@ struct TabColorMenuView: View {
         .padding(.bottom, 4)
     }
 
+    private func palette(
+        _ title: String,
+        selection: TerminalTabColor?,
+        onSelect: @escaping (TerminalTabColor) -> Void
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 3) {
+            Text(title)
+                .padding(.bottom, 2)
+
+            ForEach(Self.paletteRows, id: \.self) { row in
+                HStack(spacing: 2) {
+                    ForEach(row, id: \.self) { color in
+                        TabColorSwatch(
+                            color: color,
+                            isSelected: color == selection
+                        ) {
+                            onSelect(color)
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     static let paletteRows: [[TerminalTabColor]] = [
-        [.none, .blue, .purple, .pink, .red],
-        [.orange, .yellow, .green, .teal, .graphite],
+        [.none, .blue, .purple, .pink, .red, .orange],
+        [.yellow, .green, .teal, .graphite, .white, .black],
     ]
 
     /// Leading padding to align with the menu's icon gutter.
@@ -167,17 +214,31 @@ private struct TabColorSwatch: View {
 
     var body: some View {
         Button(action: action) {
-            Group {
-                if color == .none {
-                    Image(systemName: isSelected ? "circle.slash" : "circle")
+            ZStack {
+                if let displayColor = color.displayColor {
+                    Circle()
+                        .fill(Color(nsColor: displayColor))
+                    // White and black swatches need an outline to stay visible against
+                    // a light or dark menu background.
+                    Circle()
+                        .strokeBorder(Color.primary.opacity(0.25), lineWidth: 0.5)
+                } else {
+                    Circle()
+                        .strokeBorder(Color.secondary, lineWidth: 1)
+                    Image(systemName: "line.diagonal")
+                        .font(.system(size: 11, weight: .medium))
                         .foregroundStyle(.secondary)
-                } else if let displayColor = color.displayColor {
-                    Image(systemName: isSelected ? "checkmark.circle.fill" : "circle.fill")
-                        .foregroundStyle(Color(nsColor: displayColor))
+                }
+
+                if isSelected {
+                    Image(systemName: "checkmark")
+                        .font(.system(size: 9, weight: .bold))
+                        .foregroundStyle(color.checkmarkColor)
                 }
             }
-            .font(.system(size: 16))
-            .frame(width: 20, height: 20)
+            .frame(width: 16, height: 16)
+            .padding(2)
+            .contentShape(Circle())
         }
         .buttonStyle(.plain)
         .help(color.localizedName)

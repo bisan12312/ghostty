@@ -4,6 +4,30 @@ import SwiftUI
 import Combine
 import GhosttyKit
 
+enum TerminalSurfaceCloseRoute: Equatable {
+    case split(withConfirmation: Bool)
+    case tab
+    case tabImmediately
+    case window
+    case windowImmediately
+
+    static func resolve(
+        isRoot: Bool,
+        hasMultipleTabs: Bool,
+        withConfirmation: Bool
+    ) -> Self {
+        guard isRoot else {
+            return .split(withConfirmation: withConfirmation)
+        }
+
+        if hasMultipleTabs {
+            return withConfirmation ? .tab : .tabImmediately
+        }
+
+        return withConfirmation ? .window : .windowImmediately
+    }
+}
+
 /// A classic, tabbed terminal experience.
 class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Controller {
     override var windowNibName: NSNib.Name? {
@@ -576,6 +600,10 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
                 }
             }
         }
+
+        // Adding, removing, or reordering tabs rebuilds the tab buttons, which discards
+        // the background colors painted onto them.
+        TerminalWindow.refreshAllTabBarColors()
     }
 
     private func fixTabBar() {
@@ -659,20 +687,44 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         _ node: SplitTree<Ghostty.SurfaceView>.Node,
         withConfirmation: Bool = true
     ) {
-        // If this isn't the root then we're dealing with a split closure.
-        if surfaceTree.root != node {
+        let isRoot = surfaceTree.root == node
+        let hasMultipleTabs: Bool
+        if isRoot {
+            guard let window else {
+                assertionFailure("A root terminal surface cannot close without its managed window")
+                return
+            }
+            if let tabGroup = window.tabGroup {
+                hasMultipleTabs = tabGroup.windows.count > 1
+            } else {
+                hasMultipleTabs = false
+            }
+        } else {
+            hasMultipleTabs = false
+        }
+
+        let route = TerminalSurfaceCloseRoute.resolve(
+            isRoot: isRoot,
+            hasMultipleTabs: hasMultipleTabs,
+            withConfirmation: withConfirmation
+        )
+
+        switch route {
+        case .split(let withConfirmation):
             super.closeSurface(node, withConfirmation: withConfirmation)
-            return
-        }
 
-        // More than 1 window means we have tabs and we're closing a tab
-        if window?.tabGroup?.windows.count ?? 0 > 1 {
+        case .tab:
             closeTab(nil)
-            return
-        }
 
-        // 1 window, closing the window
-        closeWindow(nil)
+        case .tabImmediately:
+            closeTabImmediately()
+
+        case .window:
+            closeWindow(nil)
+
+        case .windowImmediately:
+            closeWindowImmediately()
+        }
     }
 
     func closeTabImmediately(registerRedo: Bool = true) {
@@ -982,6 +1034,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         let tabIndex: Int?
         weak var tabGroup: NSWindowTabGroup?
         let tabColor: TerminalTabColor
+        let tabBackgroundColor: TerminalTabColorChoice
+        let tabTextColor: TerminalTabColorChoice
     }
 
     convenience init(_ ghostty: Ghostty.App, with undoState: UndoState) {
@@ -992,7 +1046,8 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
         if let window {
             window.setFrame(undoState.frame, display: true)
             if let terminalWindow = window as? TerminalWindow {
-                terminalWindow.tabColor = undoState.tabColor
+                terminalWindow.tabBackgroundColor = undoState.tabBackgroundColor
+                terminalWindow.tabTextColor = undoState.tabTextColor
             }
 
             // If we have a tab group and index, restore the tab to its original position
@@ -1031,13 +1086,16 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     var undoState: UndoState? {
         guard let window else { return nil }
         guard !surfaceTree.isEmpty else { return nil }
+        let terminalWindow = window as? TerminalWindow
         return .init(
             frame: window.frame,
             surfaceTree: surfaceTree,
             focusedSurface: focusedSurface?.id,
             tabIndex: window.tabGroup?.windows.firstIndex(of: window),
             tabGroup: window.tabGroup,
-            tabColor: (window as? TerminalWindow)?.tabColor ?? .none)
+            tabColor: terminalWindow?.tabColor ?? .none,
+            tabBackgroundColor: terminalWindow?.tabBackgroundColor ?? .none,
+            tabTextColor: terminalWindow?.tabTextColor ?? .none)
     }
 
     // MARK: - NSWindowController
@@ -1253,8 +1311,14 @@ class TerminalController: BaseTerminalController, TabGroupCloseCoordinator.Contr
     // Called when the window will be encoded. We handle the data encoding here in the
     // window controller.
     func window(_ window: NSWindow, willEncodeRestorableState state: NSCoder) {
+        AgentChatRestore.debugLog("willEncode: window=\(window.title)")
         let data = TerminalRestorableState(from: self)
         data.encode(with: state)
+
+        // Whatever made AppKit re-encode this window also dates our own
+        // snapshot, which is what a launch falls back on when the system
+        // archive does not survive (it did not survive app updates).
+        SessionSnapshot.scheduleWrite()
     }
 
     // MARK: First Responder

@@ -58,14 +58,71 @@ class TerminalWindow: NSWindow {
         windowController as? TerminalController
     }
 
-    /// The color assigned to this window's tab. Setting this updates the tab color indicator
-    /// and marks the window's restorable state as dirty.
-    var tabColor: TerminalTabColor = .none {
+    /// The background color of this window's tab. Setting this repaints the tab and marks
+    /// the window's restorable state as dirty.
+    var tabBackgroundColor: TerminalTabColorChoice = .none {
         didSet {
-            guard tabColor != oldValue else { return }
-            tabColorIndicator.rootView = TabColorIndicatorView(tabColor: tabColor)
-            invalidateRestorableState()
+            guard tabBackgroundColor != oldValue else { return }
+            tabColorsDidChange()
         }
+    }
+
+    /// The color of this window's tab title. Setting this repaints the tab and marks the
+    /// window's restorable state as dirty.
+    var tabTextColor: TerminalTabColorChoice = .none {
+        didSet {
+            guard tabTextColor != oldValue else { return }
+            tabColorsDidChange()
+        }
+    }
+
+    /// The palette entry assigned to this window's tab background.
+    ///
+    /// This is the preset-only view of ``tabBackgroundColor``. It exists because window
+    /// restoration and the command palette both work in terms of palette entries.
+    var tabColor: TerminalTabColor {
+        get { tabBackgroundColor.preset ?? .none }
+        set { tabBackgroundColor = newValue == .none ? .none : .preset(newValue) }
+    }
+
+    /// The color to draw this window's tab title in, or nil to use the system appearance.
+    var effectiveTabTextColor: NSColor? {
+        if let color = tabTextColor.nsColor {
+            return color
+        }
+
+        // A custom background can easily leave the system's label color unreadable, so
+        // derive a readable one whenever the user hasn't picked a text color themselves.
+        return tabBackgroundColor.customColor?.readableForegroundColor
+    }
+
+    /// Returns the color currently assigned to the given part of this window's tab.
+    func tabColorChoice(for slot: TerminalTabColorPanelController.Slot) -> TerminalTabColorChoice {
+        switch slot {
+        case .background: tabBackgroundColor
+        case .text: tabTextColor
+        }
+    }
+
+    /// Assigns a color to the given part of this window's tab.
+    func setTabColorChoice(
+        _ choice: TerminalTabColorChoice,
+        for slot: TerminalTabColorPanelController.Slot
+    ) {
+        switch slot {
+        case .background: tabBackgroundColor = choice
+        case .text: tabTextColor = choice
+        }
+    }
+
+    private func tabColorsDidChange() {
+        tabColorIndicator.rootView = TabColorIndicatorView(tabColor: tabColor)
+        tab.attributedTitle = attributedTitle
+        invalidateRestorableState()
+
+        // AppKit only attaches the tab bar to the main window of a tab group, so a color
+        // change on a background tab has to be repainted by whichever window owns the bar.
+        Self.refreshAllTabBarColors()
     }
 
     // MARK: NSWindow Overrides
@@ -219,6 +276,12 @@ class TerminalWindow: NSWindow {
             tabBarDidDisappear()
         }
         viewModel.isMainWindow = true
+
+        // The tab bar follows whichever window is main, so the tab colors have to be
+        // repainted onto the buttons of the bar that is now on screen.
+        DispatchQueue.main.async { [weak self] in
+            self?.refreshTabBarColors()
+        }
     }
 
     override func resignMain() {
@@ -327,6 +390,34 @@ class TerminalWindow: NSWindow {
         }
     }
 
+    // MARK: Tab Bar Colors
+
+    /// Repaints the tab buttons of every tab bar currently on screen.
+    ///
+    /// Only the main window of a tab group actually owns an NSTabBar, so a color change
+    /// anywhere in the group has to be applied through the window that has the bar.
+    static func refreshAllTabBarColors() {
+        for case let window as TerminalWindow in NSApp.windows {
+            window.refreshTabBarColors()
+        }
+    }
+
+    /// Paints each tabbed window's chosen background color onto its native tab button.
+    func refreshTabBarColors() {
+        guard tabBarView != nil, let tabbedWindows else { return }
+
+        // Visual order only lines up with `tabbedWindows` once AppKit has finished laying
+        // the bar out. If the counts disagree we're mid-layout, and the frame observer
+        // and `becomeMain` will both run this again once it settles.
+        let tabButtons = tabButtonsInVisualOrder()
+        guard tabButtons.count == tabbedWindows.count else { return }
+
+        for (tabbedWindow, tabButton) in zip(tabbedWindows, tabButtons) {
+            let color = (tabbedWindow as? TerminalWindow)?.tabBackgroundColor.nsColor
+            TerminalTabBackgroundView.apply(color, to: tabButton)
+        }
+    }
+
     // MARK: Tab Key Equivalents
 
     var keyEquivalent: String? {
@@ -430,11 +521,15 @@ class TerminalWindow: NSWindow {
 
     // Return a styled representation of our title property.
     var attributedTitle: NSAttributedString? {
-        guard let titlebarFont = titlebarFont else { return nil }
+        // Without a custom font or tab text color there is nothing to style, and a nil
+        // attributed title lets AppKit draw the tab the way it normally would.
+        let textColor = effectiveTabTextColor
+        guard titlebarFont != nil || textColor != nil else { return nil }
 
         let attributes: [NSAttributedString.Key: Any] = [
-            .font: titlebarFont,
-            .foregroundColor: isKeyWindow ? NSColor.labelColor : NSColor.secondaryLabelColor,
+            .font: titlebarFont ?? NSFont.titleBarFont(ofSize: NSFont.systemFontSize),
+            .foregroundColor: textColor ??
+                (isKeyWindow ? NSColor.labelColor : NSColor.secondaryLabelColor),
         ]
         return NSAttributedString(string: title, attributes: attributes)
     }
@@ -708,6 +803,10 @@ extension TerminalWindow {
 
     private static let tabColorPaletteIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.tabColorPalette")
 
+    private static let tabCustomBackgroundColorIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.tabCustomBackgroundColor")
+
+    private static let tabCustomTextColorIdentifier = NSUserInterfaceItemIdentifier("com.mitchellh.ghostty.tabCustomTextColor")
+
     func configureTabContextMenuIfNeeded(_ menu: NSMenu) {
         guard isTabContextMenu(menu) else { return }
 
@@ -759,7 +858,9 @@ extension TerminalWindow {
         menu.removeItems(withIdentifiers: [
             Self.tabColorSeparatorIdentifier,
             Self.changeTitleMenuItemIdentifier,
-            Self.tabColorPaletteIdentifier
+            Self.tabColorPaletteIdentifier,
+            Self.tabCustomBackgroundColorIdentifier,
+            Self.tabCustomTextColorIdentifier
         ])
 
         let separator = NSMenuItem.separator()
@@ -774,24 +875,86 @@ extension TerminalWindow {
         changeTitleItem.setImageIfDesired(systemSymbolName: "pencil.line")
         menu.addItem(changeTitleItem)
 
+        let targetWindow = target?.window as? TerminalWindow
+
         let paletteItem = NSMenuItem()
         paletteItem.identifier = Self.tabColorPaletteIdentifier
+        // These colors are the terminal's own background and text, not the tab button's,
+        // and they are written to the config so every tab and every launch uses them.
+        // Nothing is checked because the palette no longer stores per-tab state.
         paletteItem.view = makeTabColorPaletteView(
-            selectedColor: (target?.window as? TerminalWindow)?.tabColor ?? .none
-        ) { [weak target] color in
-            (target?.window as? TerminalWindow)?.tabColor = color
-        }
+            backgroundSelection: nil,
+            textSelection: nil,
+            backgroundHandler: { [weak targetWindow] color in
+                guard let nsColor = color.displayColor else { return }
+                TerminalColorSettings.apply(nsColor, for: .background, in: targetWindow)
+            },
+            textHandler: { [weak targetWindow] color in
+                guard let nsColor = color.displayColor else { return }
+                TerminalColorSettings.apply(nsColor, for: .foreground, in: targetWindow)
+            })
         menu.addItem(paletteItem)
+
+        // Anything outside the palette comes from the standard macOS color picker.
+        for (title, identifier, slot) in [
+            ("Terminal Background Color...", Self.tabCustomBackgroundColorIdentifier,
+             TerminalTabColorPanelController.Slot.background),
+            ("Terminal Text Color...", Self.tabCustomTextColorIdentifier,
+             TerminalTabColorPanelController.Slot.text)
+        ] {
+            let item = NSMenuItem(
+                title: title,
+                action: #selector(TerminalWindow.pickCustomTabColorFromContextMenu(_:)),
+                keyEquivalent: "")
+            item.identifier = identifier
+            item.target = self
+            item.representedObject = targetWindow
+            item.tag = slot.menuItemTag
+            item.setImageIfDesired(systemSymbolName: "eyedropper")
+            menu.addItem(item)
+        }
+    }
+
+    @objc fileprivate func pickCustomTabColorFromContextMenu(_ sender: NSMenuItem) {
+        let targetWindow = sender.representedObject as? TerminalWindow ?? self
+        guard let slot = TerminalTabColorPanelController.Slot(menuItemTag: sender.tag) else {
+            Ghostty.logger.error("tab color menu item has an unknown slot tag: \(sender.tag)")
+            return
+        }
+
+        TerminalTabColorPanelController.shared.begin(for: targetWindow, slot: slot)
+    }
+}
+
+private extension TerminalTabColorPanelController.Slot {
+    /// NSMenuItem carries the slot as a tag so both custom color items can share one action.
+    var menuItemTag: Int {
+        switch self {
+        case .background: 1
+        case .text: 2
+        }
+    }
+
+    init?(menuItemTag tag: Int) {
+        switch tag {
+        case 1: self = .background
+        case 2: self = .text
+        default: return nil
+        }
     }
 }
 
 private func makeTabColorPaletteView(
-    selectedColor: TerminalTabColor,
-    selectionHandler: @escaping (TerminalTabColor) -> Void
+    backgroundSelection: TerminalTabColor?,
+    textSelection: TerminalTabColor?,
+    backgroundHandler: @escaping (TerminalTabColor) -> Void,
+    textHandler: @escaping (TerminalTabColor) -> Void
 ) -> NSView {
     let hostingView = NSHostingView(rootView: TabColorMenuView(
-        selectedColor: selectedColor,
-        onSelect: selectionHandler
+        backgroundSelection: backgroundSelection,
+        textSelection: textSelection,
+        onSelectBackground: backgroundHandler,
+        onSelectText: textHandler
     ))
     hostingView.frame.size = hostingView.intrinsicContentSize
     return hostingView

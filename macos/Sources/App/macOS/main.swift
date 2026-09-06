@@ -2,6 +2,17 @@ import AppKit
 import Cocoa
 import GhosttyKit
 
+// The app inherits the environment of whatever launched it, and agents
+// relaunch it from inside their own guarded panes and Claude sessions. Drop
+// the finished agent's guard identity and Claude session variables (a leaked
+// CLAUDE_CONFIG_DIR would pin every future pane to one subscription) before
+// ghostty_init captures the environment it hands to new surfaces.
+let clearedGuardIdentity = AgentGuardEnvironment.stripFromCurrentProcess()
+if !clearedGuardIdentity.isEmpty {
+    Ghostty.logger.info(
+        "cleared inherited agent session environment: \(clearedGuardIdentity.joined(separator: " "), privacy: .public)")
+}
+
 // Initialize Ghostty global state. We do this once right away because the
 // CLI APIs require it and it lets us ensure it is done immediately for the
 // rest of the app.

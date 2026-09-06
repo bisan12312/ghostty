@@ -58,7 +58,7 @@ extension TerminalRestorable {
 
 /// The state stored for terminal window restoration.
 final class TerminalRestorableState: TerminalRestorable {
-    static var version: Int { 7 }
+    static var version: Int { 8 }
     static var minimumVersion: Int { 5 }
 
     var focusedSurface: String? {
@@ -75,6 +75,12 @@ final class TerminalRestorableState: TerminalRestorable {
     }
     var titleOverride: String? {
         internalState.titleOverride
+    }
+    var tabBackgroundColor: TerminalTabColorChoice? {
+        internalState.tabBackgroundColor
+    }
+    var tabTextColor: TerminalTabColorChoice? {
+        internalState.tabTextColor
     }
 
     /// Internal State we use to perform unit tests
@@ -163,9 +169,18 @@ class TerminalWindowRestoration: NSObject, NSWindowRestoration {
             return
         }
 
-        // Restore our tab color and avoid unnecessary `invalidateRestorableState` calls
-        if let tabColor = state.tabColor {
-            (window as? TerminalWindow)?.tabColor = tabColor
+        // Restore our tab colors and avoid unnecessary `invalidateRestorableState` calls.
+        // `tabColor` is the older palette-only form, so the full choices win when present.
+        if let terminalWindow = window as? TerminalWindow {
+            if let tabColor = state.tabColor {
+                terminalWindow.tabColor = tabColor
+            }
+            if let tabBackgroundColor = state.tabBackgroundColor {
+                terminalWindow.tabBackgroundColor = tabBackgroundColor
+            }
+            if let tabTextColor = state.tabTextColor {
+                terminalWindow.tabTextColor = tabTextColor
+            }
         }
 
         // Restore the tab title override
@@ -199,7 +214,8 @@ class TerminalWindowRestoration: NSObject, NSWindowRestoration {
     /// This restores the focus state of the surfaceview within the given window. When restoring,
     /// the view isn't immediately attached to the window since we have to wait for SwiftUI to
     /// catch up. Therefore, we sit in an async loop waiting for the attachment to happen.
-    private static func restoreFocus(to: Ghostty.SurfaceView, inWindow: NSWindow, attempts: Int = 0) {
+    /// Also used by `SessionSnapshot` when it rebuilds a session this class never saw.
+    static func restoreFocus(to: Ghostty.SurfaceView, inWindow: NSWindow, attempts: Int = 0) {
         // For the first attempt, we schedule it immediately. Subsequent events wait a bit
         // so we don't just spin the CPU at 100%. Give up after some period of time.
         let after: DispatchTime

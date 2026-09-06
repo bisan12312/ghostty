@@ -99,6 +99,10 @@ enum AgentChatKind: String, CaseIterable {
                 "--chrome": 0,
                 "--no-chrome": 0,
                 "--add-dir": 1,
+                // The launcher's own mode flag. A running claude never carries
+                // it (the launcher consumes it); a paused supervisor's note
+                // does, and it must lead the relaunch line.
+                "--full-tools": 0,
             ]
         case .codex:
             return [
@@ -168,31 +172,238 @@ struct AgentChat: Sendable {
     let workingDirectory: String
     let processID: pid_t?
 
+    /// The Claude subscription profile the running agent was launched under
+    /// (its `CLAUDE_CONFIG_DIR`), or nil for the default profile. Kept for
+    /// exact session lookup and handoff validation only: every profile shares
+    /// one chat store, so a duplicate or restored copy is NOT pinned to this
+    /// profile — it starts through the launcher and opens under whatever the
+    /// Subscription menu currently selects, like a chat typed into a new tab.
+    let configDir: String?
+
+    /// The chat is not running: its `bin/local-claude` supervisor is waiting
+    /// for the machine to recover from a resource stop (the guard's exit 75,
+    /// memory or disk) and will start `arguments` again itself. There is no
+    /// agent process to identify — `arguments` already name the session —
+    /// but the chat is as real as a running one and restores like one.
+    let isPausedSupervisor: Bool
+
+    /// The launcher every new Claude session goes through: it asks the
+    /// subscription chooser which profile to use, applies the protected
+    /// settings, and runs the agent under the resource guard. Copies and
+    /// restores start here instead of at the bare binary so the current
+    /// Subscription selection applies to them too.
+    static let claudeLauncherPath = "/Users/adamidrees/local terminal/bin/claude"
+
+    /// Where bin/five-hour-watchdog notes what a paused supervisor will
+    /// relaunch (`argv`, `launcher_arguments`, `session_id`, `config_dir`).
+    static func pauseNoteURL(
+        supervisorPID: pid_t,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> URL {
+        homeDirectory
+            .appendingPathComponent(".claude-profiles/five-hour-switch/supervisor-notes", isDirectory: true)
+            .appendingPathComponent("\(supervisorPID).paused.json", isDirectory: false)
+    }
+
+    /// The chat a pause note describes: the launcher arguments the paused
+    /// wrapper will start again — `--resume <id>` and the continue prompt
+    /// included, `--full-tools` first when it ran in that mode. Nil when the
+    /// note names no relaunch; a note that is not JSON is an error, because
+    /// a chat that cannot be read must not quietly become a bare shell.
+    static func paused(fromNote data: Data, supervisorPID: pid_t, workingDirectory: String) throws -> AgentChat? {
+        guard let note = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let argv = note["argv"] as? [String] else { return nil }
+        let launcherArguments = note["launcher_arguments"] as? [String] ?? []
+        let configDir = note["config_dir"] as? String
+        return AgentChat(
+            kind: .claude,
+            executablePath: claudeLauncherPath,
+            arguments: launcherArguments + argv,
+            workingDirectory: workingDirectory,
+            processID: nil,
+            configDir: (configDir?.isEmpty ?? true) ? nil : configDir,
+            isPausedSupervisor: true
+        )
+    }
+
+    /// The MCP policy the launcher's lean mode injects on its own.
+    static let claudeLeanMCPConfigPath = "/Users/adamidrees/local terminal/config/claude-mcp-protected.json"
+
+    /// The program that starts a copy of this chat.
+    var launchExecutablePath: String {
+        kind == .claude ? Self.claudeLauncherPath : executablePath
+    }
+
+    /// The `--model` the running agent was started with, or nil.
+    var launchedModel: String? {
+        var index = arguments.startIndex
+        while index < arguments.endIndex {
+            let argument = arguments[index]
+            index = arguments.index(after: index)
+            if argument.hasPrefix("--model=") {
+                return String(argument.dropFirst("--model=".count))
+            }
+            if argument == "--model", index < arguments.endIndex {
+                return arguments[index]
+            }
+        }
+        return nil
+    }
+
+    /// `launcherArguments` with the model replaced. A chat that switched
+    /// models with `/model` carries the switch only in its transcript, so a
+    /// copy must be told the model it was really using, not the one from its
+    /// launch line.
+    func launcherArguments(model: String?) -> [String] {
+        var stripped: [String] = []
+        var index = launcherArguments.startIndex
+        let launcher = launcherArguments
+        while index < launcher.endIndex {
+            let argument = launcher[index]
+            index = launcher.index(after: index)
+            if argument.hasPrefix("--model=") { continue }
+            if argument == "--model" {
+                if index < launcher.endIndex { index = launcher.index(after: index) }
+                continue
+            }
+            stripped.append(argument)
+        }
+        guard let model, !model.isEmpty else { return stripped }
+        return stripped + ["--model", model]
+    }
+
+    /// `preservedArguments` as the launcher accepts them.
+    ///
+    /// The launcher adds `--settings` itself and refuses it on its command
+    /// line, and in lean mode it also injects (and refuses) the MCP/Chrome
+    /// policy. Those copies in the running agent's arguments are therefore
+    /// dropped. A session that ran with its own MCP or Chrome policy instead
+    /// gets `--full-tools`, which is how the launcher admits such flags.
+    var launcherArguments: [String] {
+        guard kind == .claude else { return preservedArguments }
+
+        let preserved = preservedArguments
+        var withoutSettings: [String] = []
+        var mcpConfigs: [String] = []
+        var usesChrome = false
+        var index = preserved.startIndex
+        while index < preserved.endIndex {
+            let argument = preserved[index]
+            index = preserved.index(after: index)
+            let name = String(argument.prefix(while: { $0 != "=" }))
+            let inlineValue: String? = argument.contains("=")
+                ? String(argument.drop(while: { $0 != "=" }).dropFirst())
+                : nil
+
+            switch name {
+            case "--settings":
+                if inlineValue == nil, index < preserved.endIndex {
+                    index = preserved.index(after: index)
+                }
+                continue
+            case "--mcp-config":
+                withoutSettings.append(argument)
+                if let inlineValue {
+                    mcpConfigs.append(inlineValue)
+                } else if index < preserved.endIndex {
+                    mcpConfigs.append(preserved[index])
+                    withoutSettings.append(preserved[index])
+                    index = preserved.index(after: index)
+                }
+                continue
+            case "--chrome":
+                usesChrome = true
+            default:
+                break
+            }
+            withoutSettings.append(argument)
+        }
+
+        let isLean = !usesChrome && mcpConfigs.allSatisfy { $0 == Self.claudeLeanMCPConfigPath }
+        guard isLean else { return ["--full-tools"] + withoutSettings }
+
+        // Lean: the launcher re-injects its own MCP/Chrome policy; hand it none.
+        var lean: [String] = []
+        index = withoutSettings.startIndex
+        while index < withoutSettings.endIndex {
+            let argument = withoutSettings[index]
+            index = withoutSettings.index(after: index)
+            switch String(argument.prefix(while: { $0 != "=" })) {
+            case "--strict-mcp-config", "--no-chrome":
+                continue
+            case "--mcp-config":
+                if !argument.contains("="), index < withoutSettings.endIndex {
+                    index = withoutSettings.index(after: index)
+                }
+                continue
+            default:
+                lean.append(argument)
+            }
+        }
+        return lean
+    }
+
     init(
         kind: AgentChatKind,
         executablePath: String,
         arguments: [String],
         workingDirectory: String,
-        processID: pid_t? = nil
+        processID: pid_t? = nil,
+        configDir: String? = nil,
+        isPausedSupervisor: Bool = false
     ) {
         self.kind = kind
         self.executablePath = executablePath
         self.arguments = arguments
         self.workingDirectory = workingDirectory
         self.processID = processID
+        self.configDir = configDir
+        self.isPausedSupervisor = isPausedSupervisor
     }
 
     /// The command line that starts a second copy of this chat.
+    ///
+    /// No `CLAUDE_CONFIG_DIR` pin: a Claude copy starts through the launcher,
+    /// which asks the subscription chooser, so it opens under the profile the
+    /// Subscription menu currently selects — the shared chat store holds the
+    /// conversation for either one.
     var duplicateCommand: String {
-        let preserved = preservedArguments
+        let preserved = launcherArguments
         let arguments = kind.duplicateArgumentsComeFirst
             ? kind.duplicateArguments + preserved
             : preserved + kind.duplicateArguments
 
-        return ([executablePath] + arguments)
-            .map(Self.shellQuoted)
-            .joined(separator: " ")
+        return Self.surfaceCommand(kind: kind, tokens: [launchExecutablePath] + arguments)
     }
+
+    /// The surface command that starts `tokens` as an agent chat.
+    ///
+    /// A Claude launch runs under a shell of the user's own. Ghostty starts a
+    /// surface's command through the setuid `login`, which keeps running as
+    /// root while it waits; a launcher that reaches the resource guard
+    /// directly beneath it makes `login` the guard's session root, whose
+    /// identity a user process cannot read (`agent-guard: cannot establish
+    /// session root identity`), and the chat dies before it starts — which
+    /// silently closed every restored Claude tab on 2026-09-02. The shell is
+    /// the same parent a chat typed into a tab has, and it keeps a failed
+    /// launch on screen instead of letting the tab vanish.
+    static func surfaceCommand(kind: AgentChatKind, tokens: [String]) -> String {
+        let commandLine = tokens.map(shellQuoted).joined(separator: " ")
+        return kind == .claude ? guardedShellCommand(commandLine: commandLine) : commandLine
+    }
+
+    /// `commandLine` (already shell-quoted) wrapped in the user-owned shell
+    /// described in `surfaceCommand`. Idempotent: a wrapped line is returned
+    /// unchanged.
+    static func guardedShellCommand(commandLine: String) -> String {
+        guard !commandLine.hasPrefix(guardedShellPrefix) else { return commandLine }
+        let script = commandLine
+            + " || { rc=$?; printf '\\n[this chat could not be started: exit %s]\\n' \"$rc\"; exec /bin/zsh -l; }"
+        return ["/bin/zsh", "-c", script].map(shellQuoted).joined(separator: " ")
+    }
+
+    /// How every `guardedShellCommand` line begins.
+    static let guardedShellPrefix = ["/bin/zsh", "-c"].map(shellQuoted).joined(separator: " ") + " "
 
     /// The running agent's own options that the duplicate is started with.
     var preservedArguments: [String] {
@@ -245,6 +456,22 @@ struct RunningProcess: Sendable {
     let executablePath: String
     let arguments: [String]
 
+    /// The process environment as the kernel reports it. Advisory: used to
+    /// read the subscription pin (`CLAUDE_CONFIG_DIR`) of a running agent.
+    let environment: [String: String]
+
+    init(
+        processID: pid_t,
+        executablePath: String,
+        arguments: [String],
+        environment: [String: String] = [:]
+    ) {
+        self.processID = processID
+        self.executablePath = executablePath
+        self.arguments = arguments
+        self.environment = environment
+    }
+
     /// The file name of the program the kernel is running.
     var executableName: String { (executablePath as NSString).lastPathComponent }
 
@@ -275,6 +502,16 @@ struct RunningProcess: Sendable {
     }
 
     var isTmuxClient: Bool { executableName == "tmux" }
+
+    /// Whether this is a `bin/local-claude` supervisor: the shell that runs
+    /// that script. It is never the agent itself (see `wrapperExecutableNames`),
+    /// but while its claude is dead during a resource stop it is what still
+    /// owns the chat.
+    var isLocalClaudeSupervisor: Bool {
+        guard Self.wrapperExecutableNames.contains(executableName),
+              arguments.count >= 2 else { return false }
+        return (arguments[1] as NSString).lastPathComponent == "local-claude"
+    }
 }
 
 /// The parent/child relationships of every process running right now.
@@ -376,6 +613,24 @@ enum ProcessDetails {
         }
 
         return path
+    }
+
+    /// When a process started, or nil when the kernel no longer lists it.
+    ///
+    /// Tells a status-line record written by an earlier process that had the
+    /// same PID apart from one written by the process running now.
+    static func startTime(of processID: pid_t) -> Date? {
+        var request: [Int32] = [CTL_KERN, KERN_PROC, KERN_PROC_PID, processID]
+        var entry = kinfo_proc()
+        var byteCount = MemoryLayout<kinfo_proc>.stride
+        guard sysctl(&request, 4, &entry, &byteCount, nil, 0) == 0,
+              byteCount == MemoryLayout<kinfo_proc>.stride,
+              entry.kp_proc.p_pid == processID else { return nil }
+        let started = entry.kp_proc.p_un.__p_starttime
+        return Date(
+            timeIntervalSince1970: TimeInterval(started.tv_sec)
+                + TimeInterval(started.tv_usec) / 1_000_000
+        )
     }
 
     /// Every vnode-backed file the process currently has open.
@@ -480,10 +735,24 @@ enum ProcessDetails {
             arguments.append(try readString())
         }
 
+        // The environment block follows the argument list. It is advisory
+        // (subscription pin lookup), so a damaged tail never fails the whole
+        // parse — reading simply stops at the first unreadable entry.
+        var environment: [String: String] = [:]
+        while index < bytes.count, bytes[index] == 0 { index += 1 }
+        while index < bytes.count {
+            guard let entry = try? readString(), !entry.isEmpty else { break }
+            guard let separator = entry.firstIndex(of: "=") else { continue }
+            let name = String(entry[entry.startIndex..<separator])
+            guard environment[name] == nil else { continue }
+            environment[name] = String(entry[entry.index(after: separator)...])
+        }
+
         return RunningProcess(
             processID: processID,
             executablePath: executablePath,
-            arguments: arguments
+            arguments: arguments,
+            environment: environment
         )
     }
 }
@@ -518,19 +787,44 @@ struct AgentChatLocator: Sendable {
 
     /// The nearest agent running under `root`.
     private func chat(under root: pid_t, in table: ProcessTable) throws -> AgentChat? {
-        for process in try describeAll(table.processAndDescendants(of: root)) {
+        let described = try describeAll(table.processAndDescendants(of: root))
+        for process in described {
             guard let kind = AgentChatKind.kind(of: process) else { continue }
 
+            let configDir = process.environment["CLAUDE_CONFIG_DIR"]
             return AgentChat(
                 kind: kind,
                 executablePath: process.launchPath,
                 arguments: Array(process.arguments.dropFirst()),
                 workingDirectory: try ProcessDetails.workingDirectory(of: process.processID),
-                processID: process.processID
+                processID: process.processID,
+                configDir: (configDir?.isEmpty ?? true) ? nil : configDir
             )
         }
 
+        // No agent runs here. A local-claude supervisor waiting out a resource
+        // stop still owns a chat — its claude is dead until the machine has
+        // room, and the pause note says what it will relaunch. Without this a
+        // relaunch during such a pause restored the terminal as a bare shell.
+        for process in described where process.isLocalClaudeSupervisor {
+            if let chat = try Self.pausedChat(supervisor: process) {
+                return chat
+            }
+        }
+
         return nil
+    }
+
+    /// The chat `process` — a local-claude supervisor — is waiting to
+    /// relaunch, or nil when it is not paused.
+    static func pausedChat(supervisor process: RunningProcess) throws -> AgentChat? {
+        let noteURL = AgentChat.pauseNoteURL(supervisorPID: process.processID)
+        guard FileManager.default.fileExists(atPath: noteURL.path) else { return nil }
+        return try AgentChat.paused(
+            fromNote: try Data(contentsOf: noteURL),
+            supervisorPID: process.processID,
+            workingDirectory: try ProcessDetails.workingDirectory(of: process.processID)
+        )
     }
 
     private func tmuxClient(under root: pid_t, in table: ProcessTable) throws -> RunningProcess? {
@@ -568,11 +862,38 @@ struct AgentChatSession: Sendable {
     let kind: AgentChatKind
     let transcriptPath: String
     let workingDirectory: String
+
+    /// The Claude subscription profile owning the transcript (the running
+    /// process's `CLAUDE_CONFIG_DIR`), or nil for the default profile.
+    let configDir: String?
+
+    init(
+        kind: AgentChatKind,
+        transcriptPath: String,
+        workingDirectory: String,
+        configDir: String? = nil
+    ) {
+        self.kind = kind
+        self.transcriptPath = transcriptPath
+        self.workingDirectory = workingDirectory
+        self.configDir = configDir
+    }
 }
 
 /// Resolves a running chat to its own session file without guessing by date.
 enum AgentChatSessionLocator {
     private static let home = FileManager.default.homeDirectoryForCurrentUser
+
+    /// The one failure that means "this chat exists, its record just is not on
+    /// disk yet". Claude writes its process-session record as it starts, so a
+    /// terminal opened a moment ago has a window in which the record is missing.
+    /// Declared once so the throw site and the retry test cannot drift apart.
+    static let claudeMissingRecordReasonPrefix = "Claude's process-session record could not be read"
+
+    /// The one Codex failure that a later attempt, or the resumed thread id on
+    /// the command line, can still answer. Every other Codex failure is real
+    /// and stays immediately visible.
+    static let codexMissingRootReason = "Codex has no open root rollout for this project"
 
     static func locate(_ chat: AgentChat) throws -> AgentChatSession {
         guard let processID = chat.processID else {
@@ -584,22 +905,108 @@ enum AgentChatSessionLocator {
         let transcriptURL: URL
         switch chat.kind {
         case .claude:
-            transcriptURL = try claudeTranscript(
-                processID: processID,
-                workingDirectory: chat.workingDirectory,
-                homeDirectory: home
-            )
+            do {
+                transcriptURL = try claudeTranscriptWithRetry(
+                    processID: processID,
+                    workingDirectory: chat.workingDirectory,
+                    homeDirectory: home,
+                    configDir: chat.configDir,
+                    maximumAttempts: 6,
+                    waitBeforeRetry: { usleep(50_000) }
+                )
+            } catch let error as AgentChatError {
+                // A chat that was itself started by `--resume` and not yet
+                // typed into has no fresh record, but its own arguments name
+                // its exact session — the same identity the restore path
+                // trusts. Codex has the equivalent fallback below.
+                guard case .chatSessionRecordIsUnavailable = error,
+                      let resumedID = AgentChatRestore.resumedSessionID(inArgumentsOf: chat) else {
+                    throw error
+                }
+                let fallbackURL = claudeProjectsRoot(
+                    homeDirectory: home,
+                    configDir: chat.configDir
+                )
+                .appendingPathComponent(claudeProjectSlug(chat.workingDirectory), isDirectory: true)
+                .appendingPathComponent("\(resumedID).jsonl", isDirectory: false)
+                var isDirectory: ObjCBool = false
+                guard FileManager.default.fileExists(
+                    atPath: fallbackURL.path,
+                    isDirectory: &isDirectory
+                ), !isDirectory.boolValue else {
+                    throw error
+                }
+                transcriptURL = fallbackURL
+            }
         case .codex:
             transcriptURL = try codexTranscript(
                 processID: processID,
-                workingDirectory: chat.workingDirectory
+                workingDirectory: chat.workingDirectory,
+                arguments: chat.arguments
             )
         }
 
         return AgentChatSession(
             kind: chat.kind,
             transcriptPath: transcriptURL.path,
-            workingDirectory: chat.workingDirectory
+            workingDirectory: chat.workingDirectory,
+            configDir: chat.kind == .claude ? chat.configDir : nil
+        )
+    }
+
+    /// The projects directory of one Claude subscription profile.
+    static func claudeProjectsRoot(homeDirectory: URL, configDir: String?) -> URL {
+        let configRoot = configDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? homeDirectory.appendingPathComponent(".claude", isDirectory: true)
+        return configRoot
+            .appendingPathComponent("projects", isDirectory: true)
+            .standardizedFileURL
+    }
+
+    /// Claude writes its process-session record while the process is starting,
+    /// so a chat opened moments ago — including one this feature just opened —
+    /// has a short window with no record on disk yet. Retry only that exact
+    /// not-written-yet state; every other failure is real and thrown at once.
+    static func claudeTranscriptWithRetry(
+        processID: pid_t,
+        workingDirectory: String,
+        homeDirectory: URL,
+        configDir: String? = nil,
+        maximumAttempts: Int,
+        waitBeforeRetry: () -> Void
+    ) throws -> URL {
+        guard maximumAttempts > 0 else {
+            throw AgentChatError.chatSessionRecordIsUnavailable(
+                reason: "Claude session lookup has no attempts configured"
+            )
+        }
+
+        var lastMissingRecordError: AgentChatError?
+        for attempt in 0..<maximumAttempts {
+            do {
+                return try claudeTranscript(
+                    processID: processID,
+                    workingDirectory: workingDirectory,
+                    homeDirectory: homeDirectory,
+                    configDir: configDir
+                )
+            } catch let error as AgentChatError {
+                guard case .chatSessionRecordIsUnavailable(let reason) = error,
+                      reason.hasPrefix(claudeMissingRecordReasonPrefix) else {
+                    throw error
+                }
+                lastMissingRecordError = error
+                if attempt + 1 < maximumAttempts {
+                    waitBeforeRetry()
+                }
+            }
+        }
+
+        if let lastMissingRecordError {
+            throw lastMissingRecordError
+        }
+        throw AgentChatError.chatSessionRecordIsUnavailable(
+            reason: claudeMissingRecordReasonPrefix
         )
     }
 
@@ -608,7 +1015,9 @@ enum AgentChatSessionLocator {
     static func claudeTranscript(
         processID: pid_t,
         workingDirectory: String,
-        homeDirectory: URL
+        homeDirectory: URL,
+        configDir: String? = nil,
+        processStartTime: (pid_t) -> Date? = ProcessDetails.startTime(of:)
     ) throws -> URL {
         let stateURL = homeDirectory
             .appendingPathComponent(".claude/sessions", isDirectory: true)
@@ -626,7 +1035,7 @@ enum AgentChatSessionLocator {
             throw error
         } catch {
             throw AgentChatError.chatSessionRecordIsUnavailable(
-                reason: "Claude's process-session record could not be read: \(error.localizedDescription)"
+                reason: "\(claudeMissingRecordReasonPrefix): \(error.localizedDescription)"
             )
         }
 
@@ -636,11 +1045,22 @@ enum AgentChatSessionLocator {
                 reason: "Claude's process-session record belongs to a different process"
             )
         }
-        guard let recordedDirectory = state["cwd"] as? String,
-              URL(fileURLWithPath: recordedDirectory).standardizedFileURL.path
-                == URL(fileURLWithPath: workingDirectory).standardizedFileURL.path else {
+        // The record's `cwd` is where the chat's Bash tool last `cd`'d: the
+        // status line reports the chat's *current* directory, which leaves
+        // the project the moment the chat works in a subfolder, while the
+        // process itself keeps running in the project. Comparing the two
+        // called a live chat "a different project", and the restart of
+        // 2026-09-06 18:59 reopened that chat as a fresh agent. Which project
+        // a record belongs to is settled by its transcript path below; which
+        // process it belongs to, by the PID above and the write time here: a
+        // record older than the process was left by an earlier process that
+        // had the same PID, and the current one has not recorded itself yet
+        // (retried, exactly like a record that is missing altogether).
+        if let recordedAt = state["recordedAt"] as? NSNumber,
+           let startedAt = processStartTime(processID),
+           recordedAt.doubleValue < startedAt.timeIntervalSince1970.rounded(.down) {
             throw AgentChatError.chatSessionRecordIsUnavailable(
-                reason: "Claude's process-session record belongs to a different project"
+                reason: "\(claudeMissingRecordReasonPrefix): it was written before this process started"
             )
         }
         guard let sessionID = state["sessionId"] as? String,
@@ -650,9 +1070,20 @@ enum AgentChatSessionLocator {
             )
         }
 
-        let projectsURL = homeDirectory
-            .appendingPathComponent(".claude/projects", isDirectory: true)
-            .standardizedFileURL
+        // The record and the process env both name the subscription profile.
+        // A mismatch means the record describes some other launch — resolving
+        // against the wrong profile's projects tree would be silently wrong.
+        let expectedConfigDir = (configDir.flatMap { $0.isEmpty ? nil : URL(fileURLWithPath: $0) }
+            ?? homeDirectory.appendingPathComponent(".claude", isDirectory: true))
+            .standardizedFileURL.path
+        if let recordedConfigDir = state["configDir"] as? String,
+           URL(fileURLWithPath: recordedConfigDir).standardizedFileURL.path != expectedConfigDir {
+            throw AgentChatError.chatSessionRecordIsUnavailable(
+                reason: "Claude's process-session record belongs to a different subscription profile"
+            )
+        }
+
+        let projectsURL = claudeProjectsRoot(homeDirectory: homeDirectory, configDir: configDir)
         let transcriptURL: URL
         if let recordedTranscript = state["transcriptPath"] as? String {
             guard recordedTranscript.hasPrefix("/") else {
@@ -682,9 +1113,11 @@ enum AgentChatSessionLocator {
             // Backward compatibility for Claude versions that publish only a
             // PID/session record. Current versions provide transcriptPath via
             // the update-safe status-line recorder and never need to recreate
-            // Claude's private project-slug algorithm.
+            // Claude's private project-slug algorithm. The project is the
+            // directory the agent process runs in (its launch directory),
+            // not the record's drifting `cwd`.
             transcriptURL = projectsURL
-                .appendingPathComponent(claudeProjectSlug(recordedDirectory), isDirectory: true)
+                .appendingPathComponent(claudeProjectSlug(workingDirectory), isDirectory: true)
                 .appendingPathComponent("\(sessionID).jsonl")
         }
         var isDirectory: ObjCBool = false
@@ -732,21 +1165,109 @@ enum AgentChatSessionLocator {
     /// Child-agent and unrelated editor rollouts do not satisfy either identity.
     private static func codexTranscript(
         processID: pid_t,
-        workingDirectory: String
+        workingDirectory: String,
+        arguments: [String]
     ) throws -> URL {
-        try codexTranscriptWithRetry(
-            workingDirectory: workingDirectory,
-            maximumAttempts: 6,
-            openFilePaths: {
-                let processIDs = try ProcessTable.snapshot()
-                    .processAndDescendants(of: processID)
-                return try mergeOpenFilePaths(
-                    processIDs: processIDs,
-                    reader: ProcessDetails.openFilePaths(of:)
-                )
-            },
-            waitBeforeRetry: { usleep(50_000) }
-        )
+        do {
+            return try codexTranscriptWithRetry(
+                workingDirectory: workingDirectory,
+                maximumAttempts: 6,
+                openFilePaths: {
+                    let processIDs = try ProcessTable.snapshot()
+                        .processAndDescendants(of: processID)
+                    return try mergeOpenFilePaths(
+                        processIDs: processIDs,
+                        reader: ProcessDetails.openFilePaths(of:)
+                    )
+                },
+                waitBeforeRetry: { usleep(50_000) }
+            )
+        } catch let error as AgentChatError {
+            // Codex stops holding its rollout open while a resumed chat sits
+            // idle, so the open descriptor alone left this dead on a pane whose
+            // whole conversation was already on disk. Fall back to the thread
+            // the process itself was told to resume — still exact identity.
+            guard case .chatSessionRecordIsUnavailable(let reason) = error,
+                  reason == codexMissingRootReason,
+                  let threadID = codexResumedThreadID(arguments: arguments) else {
+                throw error
+            }
+
+            return try codexRollout(
+                threadID: threadID,
+                sessionsRoot: home
+                    .appendingPathComponent(".codex/sessions", isDirectory: true),
+                workingDirectory: workingDirectory
+            )
+        }
+    }
+
+    /// The chat a running Codex process was told to resume, when it was told to
+    /// resume one at all.
+    ///
+    /// `codex resume <id>` reopens and appends to the rollout named after that
+    /// exact id — it does not start a new one — so the id on the command line
+    /// names the conversation this pane is showing. `fork` is deliberately not
+    /// read here: a fork writes a different rollout than the id it was given.
+    static func codexResumedThreadID(arguments: [String]) -> String? {
+        var remaining = arguments.makeIterator()
+        while let argument = remaining.next() {
+            guard argument == "resume" || argument == "--resume",
+                  let value = remaining.next(),
+                  UUID(uuidString: value) != nil else { continue }
+            return value.lowercased()
+        }
+
+        return nil
+    }
+
+    /// The saved rollout belonging to one exact Codex thread id.
+    ///
+    /// The id names one file. Requiring exactly one match that also passes the
+    /// same root-and-project check as the open-descriptor path keeps this an
+    /// exact lookup: it never falls back to a merely recent history file.
+    static func codexRollout(
+        threadID: String,
+        sessionsRoot: URL,
+        workingDirectory: String,
+        rolloutFinder: (URL, String) -> [URL] = codexRolloutFiles(in:matching:)
+    ) throws -> URL {
+        let rollouts = rolloutFinder(sessionsRoot, threadID)
+        guard rollouts.count == 1, let rollout = rollouts.first else {
+            throw AgentChatError.chatSessionRecordIsUnavailable(
+                reason: rollouts.isEmpty
+                    ? "Codex has no saved chat for the thread this terminal resumed (\(threadID))"
+                    : "Codex has more than one saved chat for the thread this terminal resumed (\(threadID))"
+            )
+        }
+        guard codexRootMetadataMatches(rollout, workingDirectory: workingDirectory) else {
+            throw AgentChatError.chatSessionRecordIsUnavailable(
+                reason: "Codex's saved chat \(threadID) is not a root chat for this project"
+            )
+        }
+
+        return rollout
+    }
+
+    /// Every saved rollout file whose name ends in one exact thread id.
+    static func codexRolloutFiles(in sessionsRoot: URL, matching threadID: String) -> [URL] {
+        let suffix = "-\(threadID.lowercased()).jsonl"
+        guard let entries = FileManager.default.enumerator(
+            at: sessionsRoot,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles, .skipsPackageDescendants]
+        ) else {
+            return []
+        }
+
+        var found: [URL] = []
+        for case let url as URL in entries {
+            let name = url.lastPathComponent
+            guard name.hasPrefix("rollout-"), name.lowercased().hasSuffix(suffix) else { continue }
+            found.append(url.standardizedFileURL)
+        }
+
+        return found
     }
 
     /// Read every process below a detected agent because a future launcher can
@@ -796,7 +1317,7 @@ enum AgentChatSessionLocator {
             )
         }
 
-        let missingRootReason = "Codex has no open root rollout for this project"
+        let missingRootReason = codexMissingRootReason
         var lastMissingRootError: AgentChatError?
         for attempt in 0..<maximumAttempts {
             do {
@@ -839,7 +1360,7 @@ enum AgentChatSessionLocator {
 
         guard candidates.count == 1, let transcriptURL = candidates.first else {
             let reason = candidates.isEmpty
-                ? "Codex has no open root rollout for this project"
+                ? codexMissingRootReason
                 : "Codex has more than one open root rollout for this project"
             throw AgentChatError.chatSessionRecordIsUnavailable(reason: reason)
         }
@@ -883,14 +1404,20 @@ struct AgentChatHandoffCommand: Sendable {
     let session: AgentChatSession
 
     var shellCommand: String {
-        [
+        var tokens = [
             Self.executablePath,
             "--source", session.kind.rawValue,
             "--transcript", session.transcriptPath,
             "--cwd", session.workingDirectory,
         ]
-        .map(AgentChat.shellQuoted)
-        .joined(separator: " ")
+        if let configDir = session.configDir, !configDir.isEmpty {
+            // Claude→Codex: the helper must validate the transcript against
+            // the owning subscription profile's projects tree, not ~/.claude.
+            tokens += ["--claude-config-dir", configDir]
+        }
+        return tokens
+            .map(AgentChat.shellQuoted)
+            .joined(separator: " ")
     }
 }
 

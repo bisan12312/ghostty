@@ -204,6 +204,10 @@ class TitlebarTabsTahoeTerminalWindow: TransparentTitlebarTerminalWindow, NSTool
         clipView.needsLayout = true
         accessoryView.needsLayout = true
 
+        // The tab buttons are rebuilt as the bar is laid out, which drops any background
+        // color we painted onto them, so re-apply once the bar is in place.
+        refreshTabBarColors()
+
         // Setup an observer for the NSTabBar frame. When system appearance changes or
         // other events occur, the tab bar can resize and clear our constraints. When this
         // happens, we need to remove our custom constraints and re-apply them once the

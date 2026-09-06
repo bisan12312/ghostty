@@ -15,17 +15,26 @@ extension TerminalRestorableState {
         let effectiveFullscreenMode: FullscreenMode?
         let tabColor: TerminalTabColor?
         let titleOverride: String?
+
+        // MARK: - Version 8
+        /// These supersede `tabColor`, which can only express a palette entry. It is still
+        /// encoded so that older versions can restore the palette part of the tab color.
+        let tabBackgroundColor: TerminalTabColorChoice?
+        let tabTextColor: TerminalTabColorChoice?
     }
 }
 
 extension TerminalRestorableState.InternalState where ViewType == Ghostty.SurfaceView {
     init(from controller: TerminalController) {
+        let window = controller.window as? TerminalWindow
         self.init(
             focusedSurface: controller.focusedSurface?.id.uuidString,
             surfaceTree: controller.surfaceTree,
             effectiveFullscreenMode: controller.fullscreenStyle?.fullscreenMode,
-            tabColor: (controller.window as? TerminalWindow)?.tabColor,
+            tabColor: window?.tabColor,
             titleOverride: controller.titleOverride,
+            tabBackgroundColor: window?.tabBackgroundColor,
+            tabTextColor: window?.tabTextColor,
         )
     }
 }

@@ -235,6 +235,29 @@ class AppDelegate: NSObject,
             matching: [.keyDown],
             handler: localEventHandler)
 
+        // Command+F project file search (hold Command, type the file's name,
+        // release to open it in a split on the right). In-app only, so it
+        // needs no permission and starts with the app.
+        ProjectFileChord.shared.enable()
+
+        // Tab-held project switching (Tab+letter jumps to that project's
+        // tab). Works inside Ghostty immediately; the session-wide event tap
+        // it also brings up makes the same chord work while any other app is
+        // frontmost. Delayed slightly so the Accessibility permission prompt
+        // is not buried behind the initial windows.
+        DispatchQueue.main.asyncAfter(deadline: .now() + .seconds(2)) {
+            ProjectTabChord.shared.enable()
+        }
+
+        // Command+D requests the user chose to defer. The agent that runs them
+        // rebuilds and restarts this app, so the queue is only ever drained
+        // from inside a running app — this is what makes "apply tonight" fire.
+        QuickFixNightQueue.shared.startWatching()
+
+        // Keep our own record of the session for launches where the system
+        // window-restoration archive comes up empty (see SessionSnapshot).
+        SessionSnapshot.beginPeriodicSaves()
+
         // Notifications
         NotificationCenter.default.addObserver(
             self,
@@ -358,9 +381,15 @@ class AppDelegate: NSObject,
             // is possible to have other windows in a few scenarios:
             //   - if we're opening a URL since `application(_:openFile:)` is called before this.
             //   - if we're restoring from persisted state
-            if TerminalController.all.isEmpty && derivedConfig.initialWindow {
+            //
+            // When macOS restored nothing, our own session snapshot gets a
+            // chance to reopen every window and tab first; only a launch with
+            // nothing to restore anywhere opens the plain initial window.
+            if TerminalController.all.isEmpty {
                 undoManager.disableUndoRegistration()
-                _ = TerminalController.newWindow(ghostty)
+                if SessionSnapshot.restoreIfNeeded(ghostty) == 0 && derivedConfig.initialWindow {
+                    _ = TerminalController.newWindow(ghostty)
+                }
                 undoManager.enableUndoRegistration()
             }
         }
@@ -371,6 +400,12 @@ class AppDelegate: NSObject,
     }
 
     func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        // The whole session is still alive here, so record it before any of
+        // it starts tearing down; this is what the next launch reopens when
+        // the system restoration archive has nothing (it has nothing after
+        // in-place app updates).
+        SessionSnapshot.writeNow()
+
         let windows = NSApplication.shared.windows
         if windows.isEmpty { return .terminateNow }
 
@@ -464,6 +499,18 @@ class AppDelegate: NSObject,
             // When opening a directory, check the configuration to decide
             // whether to open in a new tab or new window.
             config.workingDirectory = filename
+
+            // A pending chat reopen for this folder (written by the restart
+            // tooling or a lost-tab recovery) starts that chat here instead
+            // of a bare shell. Executing a file needs the confirmation below;
+            // a directory does not, so this is how chats are reopened by
+            // script without a click per tab.
+            if let resumeCommand = AgentChatRestore.consumeResumeCommandFromBridge(
+                workingDirectory: filename
+            ) {
+                config.command = AgentChatRestore.launchableCommand(resumeCommand)
+                AgentChatRestore.debugLog("openFile: \(filename) -> bridged chat \(resumeCommand.prefix(120))")
+            }
         } else {
             // Unconditionally require confirmation in the file execution case.
             // In the future I have ideas about making this more fine-grained if

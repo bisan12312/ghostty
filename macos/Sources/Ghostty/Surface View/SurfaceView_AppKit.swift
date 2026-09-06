@@ -367,6 +367,17 @@ extension Ghostty {
 
             // Setup our surface. This will also initialize all the terminal IO.
             let surface_cfg = baseConfig ?? SurfaceConfiguration()
+
+            // Seed the pwd with the directory the surface is configured to
+            // start in. A surface that runs a program directly instead of a
+            // shell (a restored or duplicated agent chat) has no shell
+            // integration to ever report a working directory, so without
+            // this seed such a tab can never learn which project it belongs
+            // to and falls back to the program's own title.
+            if let workingDirectory = surface_cfg.workingDirectory,
+               !workingDirectory.isEmpty {
+                self.pwd = workingDirectory
+            }
             let surface = surface_cfg.withCValue(view: self) { surface_cfg_c in
                 ghostty_surface_new(app, &surface_cfg_c)
             }
@@ -1835,6 +1846,7 @@ extension Ghostty {
             case uuid
             case title
             case isUserSetTitle
+            case agentResumeCommand
         }
 
         required convenience init(from decoder: Decoder) throws {
@@ -1852,6 +1864,23 @@ extension Ghostty {
             let savedTitle = try container.decodeIfPresent(String.self, forKey: .title)
             let isUserSetTitle = try container.decodeIfPresent(Bool.self, forKey: .isUserSetTitle) ?? false
 
+            // Reopen the agent chat this terminal was showing when the state
+            // was saved. A saved resume command wins; without one, a restart
+            // procedure may have bridged the chat around an app update.
+            let savedResumeCommand = try container.decodeIfPresent(
+                String.self,
+                forKey: .agentResumeCommand
+            )
+            AgentChatRestore.debugLog(
+                "decode: pwd=\(config.workingDirectory ?? "nil") saved=\(savedResumeCommand ?? "nil")"
+            )
+            if let resumeCommand = savedResumeCommand
+                ?? AgentChatRestore.consumeResumeCommandFromBridge(
+                    workingDirectory: config.workingDirectory
+                ) {
+                config.command = AgentChatRestore.launchableCommand(resumeCommand)
+            }
+
             self.init(app, baseConfig: config, uuid: uuid)
 
             // Restore the saved title after initialization
@@ -1866,10 +1895,22 @@ extension Ghostty {
 
         func encode(to encoder: Encoder) throws {
             var container = encoder.container(keyedBy: CodingKeys.self)
-            try container.encode(pwd, forKey: .pwd)
+
+            // A surface running an agent directly has no shell integration
+            // to ever set `pwd`; the kernel still knows where its process
+            // runs, and saving nil instead would restore the terminal (and
+            // the chat inside it) in the wrong folder with no project name.
+            try container.encode(
+                pwd ?? AgentChatRestore.workingDirectory(
+                    foregroundPID: surfaceModel?.foregroundPID),
+                forKey: .pwd)
             try container.encode(id.uuidString, forKey: .uuid)
             try container.encode(title, forKey: .title)
             try container.encode(titleFromTerminal != nil, forKey: .isUserSetTitle)
+            try container.encodeIfPresent(
+                AgentChatRestore.resumeCommand(foregroundPID: surfaceModel?.foregroundPID),
+                forKey: .agentResumeCommand
+            )
         }
     }
 }

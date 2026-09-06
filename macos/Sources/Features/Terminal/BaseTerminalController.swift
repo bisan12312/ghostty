@@ -2,6 +2,7 @@ import Cocoa
 import SwiftUI
 import Combine
 import GhosttyKit
+import UniformTypeIdentifiers
 
 /// A base class for windows that can contain Ghostty windows. This base class implements
 /// the bare minimum functionality that every terminal window in Ghostty should implement.
@@ -74,6 +75,13 @@ class BaseTerminalController: NSWindowController,
     /// The previous frame information from the window
     private var savedFrame: SavedFrame?
 
+    /// The frame ⌘M replaced with a half-screen one, kept so the next ⌘M can
+    /// put the window back exactly. Nil while the window is not half-screened.
+    /// See `toggleHalfScreen`.
+    var halfScreenPriorFrame: NSRect?
+    var halfScreenPriorFullscreenMode: FullscreenMode?
+    var halfScreenAwaitingFullscreenExit = false
+
     /// Cache previously applied appearance to avoid unnecessary updates
     private var appliedColorScheme: ghostty_color_scheme_e?
 
@@ -97,6 +105,27 @@ class BaseTerminalController: NSWindowController,
 
     /// The last computed title from the focused surface (without the override).
     private var lastComputedTitle: String = "👻"
+
+    /// The name of the project this tab was opened for. It takes precedence over
+    /// the terminal's own title so a tab keeps a name that identifies its
+    /// project, and it is resolved exactly once so nothing running in the
+    /// terminal can rename the tab afterwards. See `ProjectTabTitle`.
+    private(set) var projectTitle: String? {
+        didSet { applyTitleToWindow() }
+    }
+
+    /// The folder `projectTitle` names, kept so Command+F knows which project
+    /// this tab searches. Set together with the title, and never changed
+    /// afterwards for the same reason.
+    private(set) var projectURL: URL?
+
+    /// True once this tab's project name has been decided, whether or not a name
+    /// was found. A later working directory change must not re-name the tab.
+    private var projectTitleIsResolved: Bool = false
+
+    /// The subscription that resolves the project name from the first working
+    /// directory this tab reports.
+    private var projectTitleCancellable: AnyCancellable?
 
     /// The time that undo/redo operations that contain running ptys are valid for.
     var undoExpiration: Duration {
@@ -217,7 +246,7 @@ class BaseTerminalController: NSWindowController,
         // Listen for local events that we need to know of outside of
         // single surface handlers.
         self.eventMonitor = NSEvent.addLocalMonitorForEvents(
-            matching: [.flagsChanged]
+            matching: [.flagsChanged, .keyDown]
         ) { [weak self] event in self?.localEventHandler(event) }
     }
 
@@ -405,6 +434,15 @@ class BaseTerminalController: NSWindowController,
     ) {
         guard let node = surfaceTree.root?.node(view: view) else { return }
         closeSurface(node, withConfirmation: withConfirmation)
+    }
+
+    /// Delete the focused terminal immediately, including when it is the final
+    /// surface in a tab. This is intentionally separate from Ghostty's normal
+    /// close actions so window, tab, and application close confirmations remain
+    /// available through their standard shortcuts.
+    @IBAction func deleteFocusedTerminal(_ sender: Any?) {
+        guard let focusedSurface else { return }
+        closeSurface(focusedSurface, withConfirmation: false)
     }
 
     /// Close a surface node (which may contain splits), requesting confirmation if necessary.
@@ -794,8 +832,42 @@ class BaseTerminalController: NSWindowController,
         case .flagsChanged:
             localEventFlagsChanged(event)
 
+        case .keyDown:
+            localEventKeyDown(event)
+
         default:
             event
+        }
+    }
+
+    /// ⌘D opens the quick-fix agent box and ⌘M toggles the half-screen window.
+    /// The focused surface would otherwise consume ⌘D through libghostty's
+    /// default "split right" binding, and the Window menu would take ⌘M for
+    /// Minimize (moved to ⌘⌥M), so both shortcuts are claimed here, before the
+    /// event is dispatched to the window. Every controller's monitor sees every
+    /// event, so only the key window's controller handles it and all others
+    /// pass the event through untouched.
+    private func localEventKeyDown(_ event: NSEvent) -> NSEvent? {
+        guard event.modifierFlags.intersection([.command, .shift, .option, .control]) == .command,
+              let key = event.charactersIgnoringModifiers?.lowercased(),
+              let window,
+              window.isKeyWindow,
+              window.attachedSheet == nil
+        else { return event }
+
+        switch key {
+        case "d":
+            openQuickFixPanel(nil)
+            return nil
+
+        case "m":
+            // A held key auto-repeats; one press must be exactly one toggle.
+            guard !event.isARepeat else { return nil }
+            toggleHalfScreen()
+            return nil
+
+        default:
+            return event
         }
     }
 
@@ -831,6 +903,10 @@ class BaseTerminalController: NSWindowController,
         // closed surfaces.
         if let titleSurface = focusedSurface ?? lastFocusedSurface,
            surfaceTree.contains(titleSurface) {
+            // A tab that wasn't opened through the project picker still needs a
+            // stable name, so take it from the first working directory we see.
+            resolveProjectTitle(from: titleSurface)
+
             // If we have a surface, we want to listen for title changes.
             titleSurface.$title
                 .combineLatest(titleSurface.$bell)
@@ -860,14 +936,114 @@ class BaseTerminalController: NSWindowController,
     private func applyTitleToWindow() {
         guard let window else { return }
 
-        if let titleOverride {
+        // A title the user typed wins over everything, then the project this tab
+        // belongs to, and only then the title the terminal asked for.
+        if let pinnedTitle = titleOverride ?? projectTitle {
             window.title = computeTitle(
-                title: titleOverride,
+                title: pinnedTitle,
                 bell: focusedSurface?.bell ?? false)
             return
         }
 
         window.title = lastComputedTitle
+    }
+
+    /// Name this tab after the given project folder for the rest of its life.
+    func pinProjectTitle(toProjectAt projectURL: URL) {
+        projectTitleIsResolved = true
+        self.projectURL = projectURL.standardizedFileURL
+        projectTitle = ProjectTabTitle.name(for: projectURL)
+    }
+
+    /// The folder Command+F searches for this tab: the project the tab was
+    /// opened for, and otherwise the focused terminal's working directory.
+    ///
+    /// A tab that started in the home folder is named after it, but the home
+    /// folder is far too broad to list, so such a tab falls through to where
+    /// its focused terminal is now — a `cd` into a project is enough.
+    func projectFileSearchRoot() throws -> URL {
+        var candidates: [URL] = []
+        if let projectURL {
+            candidates.append(projectURL)
+        }
+        if let focusedSurface {
+            if let pwd = focusedSurface.pwd, !pwd.isEmpty {
+                candidates.append(URL(fileURLWithPath: pwd, isDirectory: true))
+            }
+            if let processPwd = AgentChatRestore.workingDirectory(
+                foregroundPID: focusedSurface.surfaceModel?.foregroundPID) {
+                candidates.append(URL(fileURLWithPath: processPwd, isDirectory: true))
+            }
+        }
+
+        var rejection: Error = ProjectFileFinderError.projectIsUnknown
+        for candidate in candidates {
+            do {
+                return try ProjectRoot.validate(candidate)
+            } catch {
+                rejection = error
+            }
+        }
+        throw rejection
+    }
+
+    /// Show `fileURL` in an editable vim in a terminal to the right of the
+    /// focused one — the split Command+\ makes, with the file in it.
+    func openProjectFileInSplitRight(_ fileURL: URL, projectRoot: URL) throws {
+        guard let focusedSurface else {
+            throw ProjectFileFinderError.noFocusedTerminal
+        }
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
+            throw ProjectFileFinderError.fileNoLongerExists(fileURL)
+        }
+
+        var config = Ghostty.SurfaceConfiguration()
+        config.workingDirectory = projectRoot.path
+        config.command = ProjectFileViewer.shellCommand(for: fileURL)
+        guard newSplit(
+            at: focusedSurface,
+            direction: .right,
+            baseConfig: config
+        ) != nil else {
+            throw ProjectFileFinderError.splitCouldNotBeCreated(fileURL)
+        }
+    }
+
+    /// File > Open File in Project… (the menu twin of Command+F).
+    @IBAction func openProjectFile(_ sender: Any?) {
+        ProjectFileChord.shared.begin(in: self, commandHeld: false)
+    }
+
+    /// Name a tab that was not opened through the project picker after the first
+    /// working directory it reports, so every tab has a stable name. A tab whose
+    /// working directory is never reported keeps the terminal's own title.
+    private func resolveProjectTitle(from surface: Ghostty.SurfaceView) {
+        guard !projectTitleIsResolved else { return }
+
+        projectTitleCancellable = surface.$pwd
+            .compactMap { $0 }
+            .filter { !$0.isEmpty }
+            .first()
+            .sink { [weak self] pwd in
+                // The project picker names its tab before the shell starts, so
+                // a working directory that arrives later must not rename it.
+                guard let self, !self.projectTitleIsResolved else { return }
+                self.pinProjectTitle(
+                    toProjectAt: URL(fileURLWithPath: pwd, isDirectory: true))
+            }
+
+        // A surface that runs a program directly instead of a shell (a
+        // restored or duplicated agent chat) has no shell integration to
+        // ever report a working directory, so its tab would keep showing
+        // the program's own title. The kernel still knows where the
+        // terminal's process runs; when it does not answer yet (the
+        // process is still starting), the next focus retries.
+        guard !projectTitleIsResolved, surface.pwd == nil else { return }
+        if let processPwd = AgentChatRestore.workingDirectory(
+            foregroundPID: surface.surfaceModel?.foregroundPID) {
+            pinProjectTitle(
+                toProjectAt: URL(fileURLWithPath: processPwd, isDirectory: true))
+        }
     }
 
     func pwdDidChange(to: URL?) {
@@ -896,6 +1072,378 @@ class BaseTerminalController: NSWindowController,
             splitDidResize(node: resize.node, to: resize.ratio)
         case .drop(let drop):
             splitDidDrop(source: drop.payload, destination: drop.destination, zone: drop.zone)
+        }
+    }
+
+    @IBAction func openProjectInNewTab(_ sender: Any?) {
+        guard let window else {
+            presentProjectPickerError(ProjectPickerError.windowIsUnavailable)
+            return
+        }
+
+        do {
+            let recentProjects = try RecentProjectStore(
+                userDefaults: .ghostty
+            ).projects()
+            if recentProjects.isEmpty {
+                presentNewProjectPanel(in: window)
+            } else {
+                presentRecentProjectPanel(recentProjects, in: window)
+            }
+        } catch {
+            presentProjectPickerError(error)
+        }
+    }
+
+    private func presentRecentProjectPanel(
+        _ recentProjects: [URL],
+        in window: NSWindow
+    ) {
+        let chooser = RecentProjectChooser(projects: recentProjects)
+        let projectButton = chooser.makeButton()
+        let subscriptionChooser = SubscriptionChooser()
+
+        let alert = NSAlert()
+        alert.messageText = "Open a Project"
+        alert.informativeText = "Recent projects are ranked from newest to oldest."
+        alert.alertStyle = .informational
+        alert.accessoryView = Self.pickerAccessoryView(
+            projectButton: projectButton,
+            subscriptionChooser: subscriptionChooser
+        )
+        alert.addButton(withTitle: "Open in New Tab")
+        alert.addButton(withTitle: "Choose New Project…")
+        alert.addButton(withTitle: "Cancel")
+        subscriptionChooser.refreshUsageInBackground()
+
+        alert.beginSheetModal(for: window) { [self, chooser, projectButton, subscriptionChooser] response in
+            switch response {
+            case .alertFirstButtonReturn:
+                do {
+                    try subscriptionChooser.applySelection()
+                    try openProjectInNewTab(
+                        chooser.selectedProject(in: projectButton),
+                        from: window
+                    )
+                } catch {
+                    presentProjectPickerError(error)
+                }
+
+            case .alertSecondButtonReturn:
+                do {
+                    // The subscription picked here still applies to whatever
+                    // project the folder panel opens next.
+                    try subscriptionChooser.applySelection()
+                } catch {
+                    presentProjectPickerError(error)
+                    return
+                }
+                DispatchQueue.main.async { [self] in
+                    presentNewProjectPanel(in: window)
+                }
+
+            case .alertThirdButtonReturn:
+                return
+
+            default:
+                presentProjectPickerError(
+                    ProjectPickerError.pickerReturnedUnexpectedResponse(
+                        response.rawValue
+                    )
+                )
+            }
+        }
+    }
+
+    /// Stacks the project pop-up over the subscription row so one accessory
+    /// view carries both. Sized to the project pop-up, which is the widest
+    /// control the picker has.
+    private static func pickerAccessoryView(
+        projectButton: NSPopUpButton,
+        subscriptionChooser: SubscriptionChooser
+    ) -> NSView {
+        let width = projectButton.frame.width
+        let subscriptionView = subscriptionChooser.makeView(width: width)
+        let spacing: CGFloat = 12
+        let height = projectButton.frame.height + spacing + subscriptionView.frame.height
+
+        let container = NSView(frame: NSRect(x: 0, y: 0, width: width, height: height))
+        projectButton.setFrameOrigin(NSPoint(x: 0, y: height - projectButton.frame.height))
+        subscriptionView.setFrameOrigin(.zero)
+        container.addSubview(projectButton)
+        container.addSubview(subscriptionView)
+        return container
+    }
+
+    private func presentNewProjectPanel(in window: NSWindow) {
+        let panel = NSOpenPanel()
+        panel.title = "Choose a Project Folder"
+        panel.message = "The project will open in a new terminal tab and move to the top of Recents."
+        panel.prompt = "Open in New Tab"
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.allowedContentTypes = [.folder]
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.resolvesAliases = true
+        panel.showsHiddenFiles = true
+
+        // The folder panel is also a place a session starts, so it carries the
+        // same subscription row — including when it is the only picker shown
+        // because there are no recent projects yet.
+        let subscriptionChooser = SubscriptionChooser()
+        panel.accessoryView = subscriptionChooser.makeView(width: 560)
+        panel.isAccessoryViewDisclosed = true
+        subscriptionChooser.refreshUsageInBackground()
+
+        panel.beginSheetModal(for: window) { [self, subscriptionChooser] response in
+            switch response {
+            case .OK:
+                guard let selectedURL = panel.url else {
+                    presentProjectPickerError(
+                        ProjectPickerError.pickerReturnedNoSelection
+                    )
+                    return
+                }
+
+                do {
+                    try subscriptionChooser.applySelection()
+                    try openProjectInNewTab(selectedURL, from: window)
+                } catch {
+                    presentProjectPickerError(error)
+                }
+
+            case .cancel:
+                return
+
+            default:
+                presentProjectPickerError(
+                    ProjectPickerError.pickerReturnedUnexpectedResponse(
+                        response.rawValue
+                    )
+                )
+            }
+        }
+    }
+
+    private func openProjectInNewTab(
+        _ selectedURL: URL,
+        from window: NSWindow
+    ) throws {
+        let projectURL = try ProjectDirectory.validate(selectedURL)
+        let projectStore = RecentProjectStore(userDefaults: .ghostty)
+        try projectStore.record(projectURL)
+
+        var config = Ghostty.SurfaceConfiguration()
+        config.workingDirectory = projectURL.path
+        guard let controller = TerminalController.newTab(
+            ghostty,
+            from: window,
+            withBaseConfig: config
+        ) else {
+            throw ProjectPickerError.tabCouldNotBeCreated(projectURL)
+        }
+
+        // Name the tab after the project immediately. Waiting for the shell to
+        // report its working directory would let the program that starts in the
+        // tab set the title first.
+        controller.pinProjectTitle(toProjectAt: projectURL)
+    }
+
+    private func presentProjectPickerError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t Open Project"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    /// Open the Claude Code or Codex chat this terminal is running a second
+    /// time, in a terminal to its right.
+    ///
+    /// The new terminal starts the same agent, in the same project folder, with
+    /// the same session options, and tells it to load the chat that is already
+    /// running there. Both terminals then hold the whole conversation and carry
+    /// it on separately, because one chat is a file its agent appends to and
+    /// two live agents writing one file would destroy the conversation this is
+    /// meant to copy.
+    @IBAction func duplicateChatInSplitRight(_ sender: Any?) {
+        do {
+            guard let focusedSurface,
+                  let surfaceModel = focusedSurface.surfaceModel,
+                  let foregroundPID = surfaceModel.foregroundPID,
+                  let processID = pid_t(exactly: foregroundPID) else {
+                throw AgentChatError.terminalHasNoRunningProcess
+            }
+
+            let chat = try AgentChatLocator(
+                processID: processID,
+                terminalDeviceName: surfaceModel.ttyName
+            ).locate()
+
+            var config = Ghostty.SurfaceConfiguration()
+            config.workingDirectory = chat.workingDirectory
+            config.command = chat.duplicateCommand
+            guard newSplit(
+                at: focusedSurface,
+                direction: .right,
+                baseConfig: config
+            ) != nil else {
+                throw AgentChatError.splitCouldNotBeCreated
+            }
+        } catch {
+            presentChatDuplicationError(error)
+        }
+    }
+
+    /// Carry the focused Claude Code chat into Codex, or the focused Codex
+    /// chat into Claude Code, in a terminal to its right.
+    ///
+    /// Unlike a summary prompt, the handoff helper imports every persisted
+    /// visible user and assistant message into the other agent's native chat
+    /// history. The target chat gets its own session and continues separately.
+    @IBAction func handoffChatInSplitRight(_ sender: Any?) {
+        do {
+            guard let focusedSurface,
+                  let surfaceModel = focusedSurface.surfaceModel,
+                  let foregroundPID = surfaceModel.foregroundPID,
+                  let processID = pid_t(exactly: foregroundPID) else {
+                throw AgentChatError.terminalHasNoRunningProcess
+            }
+
+            let chat = try AgentChatLocator(
+                processID: processID,
+                terminalDeviceName: surfaceModel.ttyName
+            ).locate()
+            let session = try AgentChatSessionLocator.locate(chat)
+
+            // Claude→Codex needs the protected Codex runtime. When it is
+            // missing (external cleanups have wiped it twice), the handoff
+            // wrapper rebuilds it — a single-job cargo build that can take
+            // an hour. Say so up front instead of opening a split that looks
+            // like it is doing nothing.
+            if session.kind == .claude,
+               !FileManager.default.isExecutableFile(atPath: Self.codexRuntimePath) {
+                guard confirmCodexRuntimeRebuild() else { return }
+            }
+
+            var config = Ghostty.SurfaceConfiguration()
+            config.workingDirectory = session.workingDirectory
+            config.command = AgentChatHandoffCommand(session: session).shellCommand
+            // A handoff that fails must leave its error on screen; with
+            // confirm-close-surface=false a closing pane is indistinguishable
+            // from "Cmd+P did nothing", which is exactly how the missing Codex
+            // runtime went unnoticed.
+            config.waitAfterCommand = true
+            guard newSplit(
+                at: focusedSurface,
+                direction: .right,
+                baseConfig: config
+            ) != nil else {
+                throw AgentChatError.splitCouldNotBeCreated
+            }
+        } catch {
+            presentChatHandoffError(error)
+        }
+    }
+
+    /// Move the Claude chat this terminal is running to the other
+    /// subscription right now, in this same terminal (Cmd+S).
+    ///
+    /// The chat is cut wherever it is — the user asked for now — and is back
+    /// within seconds as the same session on the other account, with a
+    /// continue prompt when a turn was cut. It goes through the five-hour
+    /// watchdog's own request path, so this and the automatic limit switch
+    /// are one mechanism; the terminal shows the watchdog's and the
+    /// supervisor's lines as the chat comes back.
+    @IBAction func switchChatSubscriptionNow(_ sender: Any?) {
+        do {
+            guard let focusedSurface,
+                  let surfaceModel = focusedSurface.surfaceModel,
+                  let foregroundPID = surfaceModel.foregroundPID,
+                  let processID = pid_t(exactly: foregroundPID) else {
+                throw AgentChatError.terminalHasNoRunningProcess
+            }
+
+            let chat = try AgentChatLocator(
+                processID: processID,
+                terminalDeviceName: surfaceModel.ttyName
+            ).locate()
+
+            Task { @MainActor [weak self] in
+                do {
+                    let report = try await AgentChatSubscriptionSwitch.request(chat: chat)
+                    Ghostty.logger.info("subscription switch requested: \(report, privacy: .public)")
+                } catch {
+                    self?.presentChatSubscriptionSwitchError(error)
+                }
+            }
+        } catch {
+            presentChatSubscriptionSwitchError(error)
+        }
+    }
+
+    private func presentChatSubscriptionSwitchError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t Switch This Chat’s Subscription"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    /// The protected Codex binary the claude→codex handoff imports through.
+    private static let codexRuntimePath =
+        "/Users/adamidrees/local terminal/.build-cache/local-terminal/bin/codex"
+
+    /// Asks whether to proceed with a handoff that must first rebuild the
+    /// missing Codex runtime. Returns true to proceed.
+    private func confirmCodexRuntimeRebuild() -> Bool {
+        let alert = NSAlert()
+        alert.messageText = "Codex Runtime Is Missing"
+        alert.informativeText = "The protected Codex binary is not built:\n\(Self.codexRuntimePath)\n\nThe handoff terminal will rebuild it first, which can take about an hour. Open the handoff terminal anyway?"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "Rebuild and Hand Off")
+        alert.addButton(withTitle: "Cancel")
+        return alert.runModal() == .alertFirstButtonReturn
+    }
+
+    private func presentChatDuplicationError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t Duplicate This Chat"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
+        }
+    }
+
+    private func presentChatHandoffError(_ error: Error) {
+        let alert = NSAlert()
+        alert.messageText = "Couldn’t Open This Chat in the Other Agent"
+        alert.informativeText = error.localizedDescription
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "OK")
+
+        if let window {
+            alert.beginSheetModal(for: window)
+        } else {
+            alert.runModal()
         }
     }
 
@@ -1092,6 +1640,7 @@ class BaseTerminalController: NSWindowController,
 
         // Always resync our appearance
         syncAppearance()
+        completeHalfScreenFullscreenExit()
     }
 
     // MARK: Clipboard Confirmation
@@ -1256,6 +1805,13 @@ class BaseTerminalController: NSWindowController,
 
         // Make sure we clean up all our undos
         window.undoManager?.removeAllActions(withTarget: self)
+
+        // A closed tab must leave the session snapshot too, or the next
+        // launch that falls back on it would resurrect the tab. The write is
+        // deferred past this teardown, and a capture that comes up empty
+        // (this was the last window) is never written, so a snapshot taken
+        // during app termination can't erase the session it should restore.
+        SessionSnapshot.scheduleWrite()
     }
 
     func windowDidBecomeKey(_ notification: Notification) {
@@ -1504,6 +2060,9 @@ extension BaseTerminalController: NSMenuItemValidation {
         switch item.action {
         case #selector(findHide):
             return focusedSurface?.searchState != nil
+
+        case #selector(openQuickFixPanel):
+            return window?.attachedSheet == nil
 
         default:
             return true
