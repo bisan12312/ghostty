@@ -452,10 +452,11 @@ enum ProjectFileSuggestions {
     }
 }
 
-/// The program the file opens in: the system vim, editable, with syntax
-/// colours, line numbers and mouse scrolling. Edits save themselves; Ctrl+C
-/// copies the selection to the Mac clipboard and Ctrl+V pastes from it; `q`
-/// (or `:q`) closes.
+/// The program the file opens in: the system vim in Easy mode, which behaves
+/// like a modeless click-and-type editor rather than Vim's command mode. It
+/// remains inside the terminal split, with syntax colours, line numbers and
+/// mouse scrolling. Edits save themselves; Ctrl+C copies a selection, Ctrl+V
+/// pastes, Ctrl+Z undoes, and Ctrl+Q closes the editor.
 enum ProjectFileViewer {
     static let vimPath = "/usr/bin/vim"
 
@@ -465,10 +466,10 @@ enum ProjectFileViewer {
     /// hit on every keystroke.
     static let autosaveDelayMilliseconds = 750
 
-    /// vim refuses to start with more `-c` commands than this ("Too many
-    /// "+command" ... arguments"), so `startupCommands` is capped at it —
-    /// which is why related settings share one `-c` below, and why two maps
-    /// share one where they can (a `|` ends a map command).
+    /// vim refuses to start with more than ten command arguments ("Too many
+    /// "+command" ... arguments"), so the pre-file and startup commands stay
+    /// below that ceiling — which is why related settings and maps share
+    /// commands where they can (a `|` separates map commands).
     static let maximumStartupCommands = 10
 
     /// Where vim keeps its swap files — outside the project, so editing never
@@ -484,11 +485,22 @@ enum ProjectFileViewer {
     /// (0.75 s) bounds what a kill can lose.
     static let swapDirectory = "~/.local/state/ghostty-vim-swap"
 
+    /// These commands must run before vim reads the file. A `-c` command runs
+    /// too late: vim has already chosen/created the swap file and already
+    /// emitted `SwapExists` by then. `--cmd` installs both pieces first.
+    static let preFileCommands = [
+        "set directory=\(swapDirectory)// shortmess+=A",
+        "autocmd SwapExists * call system('kill -0 ' . v:swapinfo.pid) | let v:swapchoice = v:shell_error ? (v:swapinfo.dirty ? 'r' : 'd') : 'o'",
+    ]
+
     /// The vim settings applied on start. The system vimrc skips
     /// `defaults.vim`, so nothing here can be assumed on.
     static let startupCommands = [
         "syntax enable",
-        "set number mouse=a nomodeline updatetime=\(autosaveDelayMilliseconds) directory=\(swapDirectory)// shortmess+=A",
+        // Easy mode enables backups and wraps plain text at column 78. Turn
+        // those off so autosave never creates `file~` beside source files or
+        // unexpectedly reformats prose while the user types.
+        "set number mouse=a nomodeline nobackup nowritebackup textwidth=0 updatetime=\(autosaveDelayMilliseconds)",
 
         // Autosave. `update` writes only when the buffer changed; `silent`
         // (not `silent!`) hides the "written" line but still shows a write
@@ -497,30 +509,20 @@ enum ProjectFileViewer {
         // while still typing, a pause of `updatetime` (CursorHoldI) saves.
         "autocmd TextChanged,InsertLeave,FocusLost,CursorHoldI * silent update",
 
-        // What to do when a swap file already exists, decided without the
-        // ATTENTION prompt: if the vim that owns it is still running, this
-        // is a second viewer of the same file — open read-only rather than
-        // let two autosaves overwrite each other. If that vim is gone, the
-        // swap is a leftover of a killed pane: recover it when it holds
-        // unsaved text (vim then shows what it recovered), otherwise just
-        // delete it and open the file from disk.
-        "autocmd SwapExists * call system('kill -0 ' . v:swapinfo.pid) | let v:swapchoice = v:shell_error ? (v:swapinfo.dirty ? 'r' : 'd') : 'o'",
-
         // Mac clipboard through vim's `*` register, which this vim links to
-        // the pasteboard. Ctrl+C copies the (mouse or keyboard) selection;
-        // in insert mode it just leaves insert mode — via <Esc> so the
-        // InsertLeave autosave still fires. Ctrl+V pastes: after the cursor
-        // in normal mode, at the cursor in insert mode, and over a selection
-        // in visual mode (`c` into the black-hole register so the deleted
-        // text cannot overwrite what is about to be pasted). Blockwise
-        // visual, which Ctrl+V used to start, moves to Ctrl+Q.
-        "vnoremap <C-c> \"*y|inoremap <C-c> <Esc>",
+        // the pasteboard. Ctrl+C copies the mouse/keyboard selection and does
+        // nothing when there is no selection, instead of dropping the editor
+        // into command mode. Ctrl+V pastes at the cursor or over a selection
+        // (`c` uses the black-hole register so replaced text cannot overwrite
+        // the clipboard). Easy mode also supplies ordinary Ctrl+Z undo,
+        // cursor, backspace, select-all and click-and-type behaviour.
+        "vnoremap <C-c> \"*y|inoremap <C-c> <Nop>",
         "nnoremap <C-v> \"*p|inoremap <C-v> <C-r><C-o>*",
         "vnoremap <C-v> \"_c<C-r><C-o>*<Esc>",
 
-        // `confirm` so quitting an edited-but-unsaved file asks whether to
-        // save it instead of refusing with a bare E37. With autosave that
-        // only happens in the split second before a save lands.
+        // `q` is only a quit key if someone deliberately enters Normal mode;
+        // in Easy mode it inserts the letter q. Ctrl+Q is Easy mode's normal
+        // close command. `confirm` protects the split second before autosave.
         "nnoremap <C-q> <C-v>|nnoremap q :confirm quit<CR>",
     ]
 
@@ -537,7 +539,11 @@ enum ProjectFileViewer {
 
     static func shellScript(for file: URL) -> String {
         // `--` ends the options so a name starting with `-` still opens.
-        var arguments = [vimPath]
+        // `-y` is vim's built-in Easy mode: modeless, click-and-type editing.
+        var arguments = [vimPath, "-y"]
+        for command in preFileCommands {
+            arguments += ["--cmd", command]
+        }
         for command in startupCommands {
             arguments += ["-c", command]
         }

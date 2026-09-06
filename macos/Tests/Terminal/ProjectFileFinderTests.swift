@@ -255,10 +255,10 @@ struct ProjectFileFinderTests {
         let command = ProjectFileViewer.shellScript(for: file)
 
         #expect(command.hasPrefix(
-            "mkdir -p \"$HOME/.local/state/ghostty-vim-swap\" && exec '/usr/bin/vim' '-c' 'syntax enable'"))
+            "mkdir -p \"$HOME/.local/state/ghostty-vim-swap\" && exec '/usr/bin/vim' '-y'"))
         #expect(command.hasSuffix("'--' '/tmp/my project/it'\\''s.swift'"))
         #expect(command.contains(
-            "'-c' 'set number mouse=a nomodeline updatetime=750 directory=~/.local/state/ghostty-vim-swap// shortmess+=A'"))
+            "'-c' 'set number mouse=a nomodeline nobackup nowritebackup textwidth=0 updatetime=750'"))
     }
 
     /// The file must open writable: `-R` would make every `:w` fail.
@@ -267,6 +267,15 @@ struct ProjectFileFinderTests {
 
         #expect(!command.contains("'-R'"))
         #expect(command.contains("nnoremap q :confirm quit<CR>'"))
+    }
+
+    /// Opening a file must feel like a normal text editor: typing inserts text
+    /// immediately, without first pressing `i` or learning Vim's Normal mode.
+    @Test func viewerStartsInModelessClickAndTypeMode() {
+        let command = ProjectFileViewer.shellScript(for: URL(fileURLWithPath: "/tmp/a.swift"))
+
+        #expect(command.contains("'/usr/bin/vim' '-y'"))
+        #expect(command.contains("nobackup nowritebackup textwidth=0"))
     }
 
     @Test func viewerSavesByItselfWithoutHidingAFailedWrite() {
@@ -286,9 +295,10 @@ struct ProjectFileFinderTests {
         let command = ProjectFileViewer.shellScript(for: URL(fileURLWithPath: "/tmp/a.swift"))
 
         #expect(!command.contains("'-n'"))
-        #expect(command.contains("directory=~/.local/state/ghostty-vim-swap//"))
+        #expect(command.contains(
+            "'--cmd' 'set directory=~/.local/state/ghostty-vim-swap// shortmess+=A'"))
         #expect(command.contains("shortmess+=A"))
-        #expect(ProjectFileViewer.startupCommands.contains(
+        #expect(ProjectFileViewer.preFileCommands.contains(
             "autocmd SwapExists * call system('kill -0 ' . v:swapinfo.pid) | let v:swapchoice = v:shell_error ? (v:swapinfo.dirty ? 'r' : 'd') : 'o'"))
         #expect(command.contains("v:swapchoice"))
     }
@@ -296,7 +306,7 @@ struct ProjectFileFinderTests {
     @Test func viewerWiresControlCAndControlVToTheMacClipboard() {
         let command = ProjectFileViewer.shellScript(for: URL(fileURLWithPath: "/tmp/a.swift"))
 
-        #expect(command.contains("'vnoremap <C-c> \"*y|inoremap <C-c> <Esc>'"))
+        #expect(command.contains("'vnoremap <C-c> \"*y|inoremap <C-c> <Nop>'"))
         #expect(command.contains("'nnoremap <C-v> \"*p|inoremap <C-v> <C-r><C-o>*'"))
         #expect(command.contains("'vnoremap <C-v> \"_c<C-r><C-o>*<Esc>'"))
         #expect(command.contains("'nnoremap <C-q> <C-v>|nnoremap q :confirm quit<CR>'"))
@@ -306,11 +316,15 @@ struct ProjectFileFinderTests {
     /// options, and an editor that never opens looks exactly like a broken
     /// Command+F. Twelve commands did that once.
     @Test func viewerStaysWithinVimsStartupCommandLimit() {
-        #expect(ProjectFileViewer.startupCommands.count <= ProjectFileViewer.maximumStartupCommands)
+        #expect(
+            ProjectFileViewer.preFileCommands.count + ProjectFileViewer.startupCommands.count
+                <= ProjectFileViewer.maximumStartupCommands)
 
         let command = ProjectFileViewer.shellScript(for: URL(fileURLWithPath: "/tmp/a.swift"))
         let dashCCount = command.components(separatedBy: " '-c' ").count - 1
+        let preCommandCount = command.components(separatedBy: " '--cmd' ").count - 1
         #expect(dashCCount == ProjectFileViewer.startupCommands.count)
+        #expect(preCommandCount == ProjectFileViewer.preFileCommands.count)
     }
 
     // MARK: - Project root
